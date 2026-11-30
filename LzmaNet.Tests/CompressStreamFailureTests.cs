@@ -260,12 +260,23 @@ public class CompressStreamFailureTests
             new XzCompressOptions { Preset = 6, Threads = 4, BlockSize = block }, leaveOpen: true);
 
         // Enqueuing block 5 writes block 1, which fails while blocks 2-4 still encode.
-        await Assert.That(async () => await xz.WriteAsync(data)).Throws<IOException>();
+        // A sync Write, and no await before DisposeAsync: the failure must not wait
+        // for a thread-pool continuation queued behind those encodes on a busy runner.
+        Exception? writeError = null;
+        try
+        {
+            xz.Write(data);
+        }
+        catch (IOException e)
+        {
+            writeError = e;
+        }
 
         ValueTask dispose = xz.DisposeAsync();
         // Used to wait for blocks 2-4 synchronously, blocking the calling thread.
         bool completedSynchronously = dispose.IsCompleted;
         await dispose;
+        await Assert.That(writeError).IsNotNull();
         await Assert.That(completedSynchronously).IsFalse();
     }
 }
