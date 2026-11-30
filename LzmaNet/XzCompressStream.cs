@@ -162,10 +162,13 @@ public sealed class XzCompressStream : Stream
     /// Flushes the base stream. Input is compressed in whole blocks, when a block fills
     /// and on dispose, so data written since the last full block stays buffered: ending
     /// a block on every flush would reset the dictionary each time.
+    /// After a failed or cancelled write, rethrows that write's exception, like a later
+    /// write does: the output will be left unterminated, so a flush must not look successful.
     /// </summary>
     public override void Flush()
     {
         Portable.ThrowIfDisposed(_disposed, this);
+        _failure?.Throw();
         _baseStream.Flush();
     }
 
@@ -173,6 +176,7 @@ public sealed class XzCompressStream : Stream
     public override async Task FlushAsync(CancellationToken cancellationToken)
     {
         Portable.ThrowIfDisposed(_disposed, this);
+        _failure?.Throw();
         await _baseStream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -517,7 +521,7 @@ public sealed class XzCompressStream : Stream
             }
             finally
             {
-                AbandonInFlight();
+                await AbandonInFlightAsync().ConfigureAwait(false);
                 _encoder?.Dispose();
                 _inputBuffer.Dispose();
                 if (!_leaveOpen)
@@ -548,6 +552,24 @@ public sealed class XzCompressStream : Stream
             try
             {
                 task.GetAwaiter().GetResult().Data.Dispose();
+            }
+            catch
+            {
+                // The stream already failed; this block's own error adds nothing.
+            }
+        }
+        _inFlight.Clear();
+    }
+
+    /// <inheritdoc cref="AbandonInFlight"/>
+    /// <remarks>Awaits the encodes instead of blocking a thread on them.</remarks>
+    private async ValueTask AbandonInFlightAsync()
+    {
+        foreach (var task in _inFlight)
+        {
+            try
+            {
+                (await task.ConfigureAwait(false)).Data.Dispose();
             }
             catch
             {

@@ -240,7 +240,7 @@ using (var xz = new XzCompressStream(output, opts))
 - `FlushAsync(CancellationToken)` — flushes the underlying stream. Input is compressed in whole blocks (when a block fills, and on dispose), so data written since the last full block is not yet in the output
 - `DisposeAsync()` — finalizes the XZ stream and disposes resources asynchronously
 
-If a `Write`/`WriteAsync` call throws or is cancelled, the stream is marked failed: later writes rethrow the original exception, and `Dispose`/`DisposeAsync` release resources without writing the index and footer. The output is then a truncated .xz that readers reject, rather than a valid-looking file that may be missing data. Disposing does not throw in this case, so don't treat the output as complete after catching a write exception.
+If a `Write`/`WriteAsync` call throws or is cancelled, the stream is marked failed: later writes and flushes rethrow the original exception, and `Dispose`/`DisposeAsync` release resources without writing the index and footer. The output is then a truncated .xz that readers reject, rather than a valid-looking file that may be missing data. Disposing does not throw in this case, so don't treat the output as complete after catching a write exception.
 
 Use `await using` instead of `using` for async disposal:
 

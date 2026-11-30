@@ -232,4 +232,40 @@ public class CompressStreamFailureTests
         await xz.DisposeAsync();
         await Assert.That(DecodeAll(sink.ToArray()).AsSpan().SequenceEqual(data)).IsTrue();
     }
+
+    [Test]
+    [Arguments(1)]
+    [Arguments(4)]
+    public async Task FlushAfterAFailedWrite_RethrowsTheFailure(int threads)
+    {
+        var sink = new FailOnceStream(failingWrite: 1); // the stream header
+        var xz = new XzCompressStream(sink, new XzCompressOptions { Preset = 0, Threads = threads }, leaveOpen: true);
+        await Assert.That(() => xz.Write(new byte[10])).Throws<IOException>();
+
+        // The output will be left unterminated, so a flush must not report success.
+        await Assert.That(() => xz.Flush()).Throws<IOException>().WithMessage("transient write failure");
+        await Assert.That(async () => await xz.FlushAsync()).Throws<IOException>().WithMessage("transient write failure");
+        xz.Dispose();
+    }
+
+    [Test]
+    public async Task DisposeAsync_AfterAFailedWrite_DoesNotBlockOnEncodesInFlight()
+    {
+        const int block = 4 << 20;
+        // Block 1 is zeros and encodes at once; blocks 2-5 are noise and take far longer.
+        byte[] data = new byte[5 * block];
+        new Random(9).NextBytes(data.AsSpan(block));
+        var sink = new FailOnceStream(failingWrite: 2); // writing block 1 fails
+        var xz = new XzCompressStream(sink,
+            new XzCompressOptions { Preset = 6, Threads = 4, BlockSize = block }, leaveOpen: true);
+
+        // Enqueuing block 5 writes block 1, which fails while blocks 2-4 still encode.
+        await Assert.That(async () => await xz.WriteAsync(data)).Throws<IOException>();
+
+        ValueTask dispose = xz.DisposeAsync();
+        // Used to wait for blocks 2-4 synchronously, blocking the calling thread.
+        bool completedSynchronously = dispose.IsCompleted;
+        await dispose;
+        await Assert.That(completedSynchronously).IsFalse();
+    }
 }
