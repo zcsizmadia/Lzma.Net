@@ -93,9 +93,16 @@ public sealed class XzCompressOptions
     /// <c>max(dictionarySize × 2, 1 MB)</c>.
     /// Larger blocks improve compression ratio; smaller blocks reduce memory usage
     /// and allow parallel decompression of the output.
-    /// Must be at least 4 KB.
+    /// Must be between 4 KB and <see cref="MaxBlockSize"/>.
     /// </summary>
     public int? BlockSize { get; set; }
+
+    /// <summary>
+    /// Largest <see cref="BlockSize"/>: the longest array the runtime allows (2,147,483,591
+    /// bytes on .NET), since a block's input is buffered in one array until the block is full.
+    /// Writes of any size are taken a block at a time.
+    /// </summary>
+    public static int MaxBlockSize => Portable.ArrayMaxLength;
 
     /// <summary>
     /// Optional pre-compression filter (BCJ or Delta) applied before LZMA2.
@@ -140,6 +147,9 @@ public sealed class XzCompressOptions
                 $"Dictionary size must be at most {MaxDictionarySize} bytes (512 MB).");
         if (BlockSize.HasValue && BlockSize.Value < 4096)
             throw new ArgumentOutOfRangeException(nameof(BlockSize), "Block size must be at least 4 KB.");
+        if (BlockSize.HasValue && BlockSize.Value > MaxBlockSize)
+            throw new ArgumentOutOfRangeException(nameof(BlockSize),
+                $"Block size must be at most {MaxBlockSize} bytes, the longest array the runtime allows.");
         if (!Portable.IsDefined(Filter))
             throw new ArgumentOutOfRangeException(nameof(Filter));
         if (Filter == XzFilterType.Delta && (DeltaDistance < 1 || DeltaDistance > 256))
