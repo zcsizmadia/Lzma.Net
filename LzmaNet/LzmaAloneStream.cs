@@ -107,12 +107,52 @@ public sealed class LzmaAloneCompressStream : Stream
         Portable.ThrowIfDisposed(_disposed, this);
         if (_finished)
             throw new InvalidOperationException("Stream has been finalized.");
-        EnsureWithinInputLimit(_inputBuffer.Length, buffer.Length);
-        _inputBuffer.Write(buffer);
+        _failure?.Throw();
+        if (_aborted)
+            return;
+        try
+        {
+            EnsureWithinInputLimit(_inputBuffer.Length, buffer.Length);
+            _inputBuffer.Write(buffer);
+        }
+        catch (Exception e)
+        {
+            _failure ??= ExceptionDispatchInfo.Capture(e);
+            throw;
+        }
     }
 
-    /// <inheritdoc/>
-    public override void Flush() { }
+    // Set when a write fails (the input limit, out of memory). The buffered input then lacks
+    // data the caller handed over, so Dispose writes nothing, and later writes and flushes
+    // rethrow it.
+    private ExceptionDispatchInfo? _failure;
+
+    private bool _aborted;
+
+    /// <summary>
+    /// Abandons the output, so that disposing this stream writes nothing to the underlying
+    /// stream. Call it when your own loop fails (the source read throws, the user cancels)
+    /// before the stream is disposed. Otherwise disposing compresses the input buffered so
+    /// far into a valid .lzma file that no reader can tell from a complete one.
+    /// </summary>
+    /// <remarks>
+    /// <para>Disposing still disposes the underlying stream unless the stream was created with
+    /// <c>leaveOpen</c>. Later writes are discarded, so a wrapper that writes from its own
+    /// Dispose (a <see cref="StreamWriter"/>) does not replace your exception with one of its
+    /// own; if a write had already failed, later writes still rethrow that failure. Once the
+    /// stream is disposed, Abort has no effect: the output is final by then.</para>
+    /// <para>Abort is not synchronized. Call it from the code that owns the writes, such as the
+    /// copy loop's <c>catch</c> block, never concurrently with Write or Dispose.</para>
+    /// </remarks>
+    public void Abort() => _aborted = true;
+
+    /// <summary>
+    /// Writes nothing: the whole input is compressed when the stream is disposed. After a
+    /// failed write, rethrows that write's exception, as <see cref="XzCompressStream"/> does:
+    /// the output will be left empty, so a flush must not look successful.
+    /// <see cref="Stream.FlushAsync(CancellationToken)"/> runs this too.
+    /// </summary>
+    public override void Flush() => _failure?.Throw();
 
     private void Finalize_()
     {
@@ -154,14 +194,36 @@ public sealed class LzmaAloneCompressStream : Stream
     {
         if (!_disposed)
         {
+            _disposed = true;
             if (disposing)
             {
-                Finalize_();
-                _inputBuffer.Dispose();
-                if (!_leaveOpen)
-                    _baseStream.Dispose();
+                bool finalizeThrew = true;
+                try
+                {
+                    if (!_aborted && _failure == null)
+                        Finalize_();
+                    finalizeThrew = false;
+                }
+                finally
+                {
+                    // Release the base stream even when finalizing failed, so the caller
+                    // can delete the partial output.
+                    _inputBuffer.Dispose();
+                    if (!_leaveOpen)
+                    {
+                        try
+                        {
+                            _baseStream.Dispose();
+                        }
+                        catch when (finalizeThrew || _aborted || _failure != null)
+                        {
+                            // Keep the finalize exception over the base stream's own failure
+                            // to flush on dispose, and do not replace the caller's exception
+                            // after Abort or a failed write.
+                        }
+                    }
+                }
             }
-            _disposed = true;
         }
         base.Dispose(disposing);
     }
