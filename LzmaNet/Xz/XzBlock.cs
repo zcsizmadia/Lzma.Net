@@ -85,9 +85,10 @@ internal static class XzBlock
 
     /// <summary>
     /// The header fields that decide how a block is decoded. Sizes are -1 when absent.
+    /// <c>Filters</c> are the BCJ/Delta filters (ID, properties) in header order, LZMA2 excluded.
     /// </summary>
     internal readonly record struct BlockHeaderInfo(
-        long CompressedSize, long UncompressedSize, int DictSize, bool HasFilters);
+        long CompressedSize, long UncompressedSize, int DictSize, (ulong Id, byte[] Props)[] Filters);
 
     /// <summary>
     /// Validates a block header (CRC32, flags, filter chain, padding) and returns its fields.
@@ -108,6 +109,7 @@ internal static class XzBlock
         if (comp == 0)
             throw new LzmaDataErrorException("XZ block compressed size is zero.");
         int numFilters = (flags & 0x03) + 1;
+        var filters = new (ulong Id, byte[] Props)[numFilters - 1];
         ulong id = 0;
         byte[] props = [];
         for (int f = 0; f < numFilters; f++)
@@ -120,6 +122,8 @@ internal static class XzBlock
             pos += (int)size;
             if (!FilterFactory.IsSupported(id))
                 throw new LzmaException($"Unsupported XZ filter: 0x{id:X}.");
+            if (f < filters.Length)
+                filters[f] = (id, props);
         }
         if (id != XzConstants.FilterIdLzma2)
             throw new LzmaException("Last filter in XZ block must be LZMA2.");
@@ -127,7 +131,7 @@ internal static class XzBlock
             throw new LzmaDataErrorException("Invalid LZMA2 filter properties size.");
         foreach (byte b in data[pos..])
             if (b != 0) throw new LzmaDataErrorException("Non-zero padding in XZ block header.");
-        return new BlockHeaderInfo(comp, uncomp, Lzma2Encoder.DecodeDictSize(props[0]), numFilters > 1);
+        return new BlockHeaderInfo(comp, uncomp, Lzma2Encoder.DecodeDictSize(props[0]), filters);
     }
 
     private static long ToVli(ulong value) => value <= long.MaxValue / 4
