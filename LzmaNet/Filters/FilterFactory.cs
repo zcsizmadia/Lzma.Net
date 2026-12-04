@@ -42,8 +42,32 @@ internal static class FilterFactory
         if (properties.Length != 4)
             throw new LzmaDataErrorException($"Invalid BCJ filter properties size: {properties.Length}.");
 
-        return BinaryPrimitives.ReadUInt32LittleEndian(properties);
+        // Like liblzma (simple_coder.c), reject a start offset that isn't a
+        // multiple of the filter's instruction alignment.
+        uint startPosition = BinaryPrimitives.ReadUInt32LittleEndian(properties);
+        uint alignment = GetAlignment(filterId);
+        if ((startPosition & (alignment - 1)) != 0)
+            throw new LzmaDataErrorException(
+                $"BCJ filter start offset {startPosition} is not a multiple of {alignment}.");
+
+        return startPosition;
     }
+
+    /// <summary>
+    /// Instruction alignment of a BCJ filter, as liblzma passes it to
+    /// lzma_simple_coder_init: the start offset must be a multiple of it.
+    /// </summary>
+    private static uint GetAlignment(ulong filterId) => filterId switch
+    {
+        XzConstants.FilterIdPowerPc => 4,
+        XzConstants.FilterIdIa64 => 16,
+        XzConstants.FilterIdArm => 4,
+        XzConstants.FilterIdArmThumb => 2,
+        XzConstants.FilterIdSparc => 4,
+        XzConstants.FilterIdArm64 => 4,
+        XzConstants.FilterIdRiscV => 2,
+        _ => 1, // x86
+    };
 
     /// <summary>
     /// Checks if a filter ID is a supported BCJ or Delta filter.
