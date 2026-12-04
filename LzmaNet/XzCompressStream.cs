@@ -386,7 +386,7 @@ public sealed class XzCompressStream : Stream
         ulong filterId = _filterId;
         byte[]? filterProps = _filterProps;
 
-        return Task.Run(() =>
+        return StartEncode(() =>
         {
             try
             {
@@ -403,6 +403,16 @@ public sealed class XzCompressStream : Stream
             }
         });
     }
+
+    /// <summary>
+    /// Runs the block encodes of the multi-threaded pipeline. Tests replace it to hold
+    /// encodes in flight.
+    /// </summary>
+    internal TaskScheduler EncodeScheduler { get; init; } = TaskScheduler.Default;
+
+    // Task.Run, on EncodeScheduler.
+    private Task<EncodedBlock> StartEncode(Func<EncodedBlock> encode)
+        => Task.Factory.StartNew(encode, CancellationToken.None, TaskCreationOptions.DenyChildAttach, EncodeScheduler);
 
     private void EnqueueBlock()
     {
