@@ -281,8 +281,9 @@ public sealed class LzmaAloneDecompressStream : Stream
         ReadExact(_baseStream, header);
         if (!LzmaConstants.DecodeProperties(header[0], out int lc, out int lp, out int pb))
             throw new LzmaFormatException("Invalid .lzma properties byte.");
-        // Dictionary size (header[1..5]) is not needed: the output buffer serves
-        // as the window.
+        // The output buffer serves as the window; the dictionary size only bounds
+        // match distances.
+        uint dictSize = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(1, 4));
         ulong declaredSize = BinaryPrimitives.ReadUInt64LittleEndian(header.Slice(5, 8));
         bool sizeKnown = declaredSize != ulong.MaxValue;
 
@@ -297,7 +298,7 @@ public sealed class LzmaAloneDecompressStream : Stream
         _baseStream.CopyTo(compressed);
         var input = compressed.GetBuffer().AsSpan(0, (int)compressed.Length);
 
-        var decoder = new LzmaDecoder(lc, lp, pb);
+        var decoder = new LzmaDecoder(lc, lp, pb, dictSize);
         var rc = new RangeDecoder();
         rc.Init(input, 0);
 

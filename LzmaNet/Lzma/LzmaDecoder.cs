@@ -56,6 +56,7 @@ internal sealed class LzmaDecoder
     private int _lc, _lp, _pb;
     private int _posMask;
     private int _litPosMask;
+    private readonly int _dictLimit;
 
     // State
     private int _state;
@@ -83,13 +84,17 @@ internal sealed class LzmaDecoder
     /// <param name="lc">Number of literal context bits (0-8).</param>
     /// <param name="lp">Number of literal position bits (0-4).</param>
     /// <param name="pb">Number of position bits (0-4).</param>
-    public LzmaDecoder(int lc, int lp, int pb)
+    /// <param name="dictSize">Dictionary size declared by the container; a match
+    /// distance beyond it is rejected.</param>
+    public LzmaDecoder(int lc, int lp, int pb, uint dictSize)
     {
         _lc = lc;
         _lp = lp;
         _pb = pb;
         _posMask = (1 << pb) - 1;
         _litPosMask = (1 << lp) - 1;
+        // liblzma's lz_decoder_init: at least 4 KiB, rounded up to a multiple of 16.
+        _dictLimit = (int)Math.Min((Math.Max(dictSize, 4096u) + 15L) & ~15L, int.MaxValue);
 
         int numLitSubcoders = 1 << (lc + lp);
         _probs = new ushort[kLiteral + numLitSubcoders * LzmaConstants.kLitSubcoderSize];
@@ -526,6 +531,12 @@ internal sealed class LzmaDecoder
                             * LzmaConstants.kNumPosSlots),
                     1u << LzmaConstants.kNumPosSlotBits) - (1 << LzmaConstants.kNumPosSlotBits);
                 rep0 = DecodeDistance(ref rc, ref input, ref probs, distSlot);
+                // liblzma's dict_is_distance_valid also bounds a distance by the
+                // dictionary size; checking new distances suffices, because rep
+                // distances are earlier ones. Signed, so the end marker (-1)
+                // reaches its own check below.
+                if (rep0 >= _dictLimit)
+                    throw new LzmaDataErrorException("Match distance exceeds the dictionary size.");
                 state = LzmaConstants.StateUpdateMatch(state);
             }
 

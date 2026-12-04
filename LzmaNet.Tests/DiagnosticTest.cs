@@ -145,7 +145,7 @@ public class DiagnosticTest
         encoder.Encode(input, cs);
         byte[] compressed = cs.ToArray();
 
-        var decoder = new LzmaDecoder(props.Lc, props.Lp, props.Pb);
+        var decoder = new LzmaDecoder(props.Lc, props.Lp, props.Pb, (uint)props.DictionarySize);
         decoder.ResetState();
         byte[] output = new byte[2];
         int outPos = 0;
@@ -164,14 +164,14 @@ public class DiagnosticTest
         byte[] compressed = cs.ToArray();
         await Assert.That(compressed.Length).IsEqualTo((int)bytesWritten);
 
-        var decoder2 = new LzmaDecoder(props.Lc, props.Lp, props.Pb);
+        var decoder2 = new LzmaDecoder(props.Lc, props.Lp, props.Pb, (uint)props.DictionarySize);
         decoder2.ResetState();
         byte[] output2 = new byte[input.Length - 1];
         int outPos2 = 0;
         decoder2.Decode(compressed.AsMemory(), 0, output2, ref outPos2, input.Length - 1);
         await Assert.That(output2.SequenceEqual(input[..(input.Length - 1)])).IsTrue();
 
-        var decoder = new LzmaDecoder(props.Lc, props.Lp, props.Pb);
+        var decoder = new LzmaDecoder(props.Lc, props.Lp, props.Pb, (uint)props.DictionarySize);
         decoder.ResetState();
         byte[] output = new byte[input.Length];
         int outPos = 0;
@@ -195,7 +195,7 @@ public class DiagnosticTest
 
         await Assert.That(compressed.Length < input.Length).IsTrue();
 
-        var decoder = new LzmaDecoder(props.Lc, props.Lp, props.Pb);
+        var decoder = new LzmaDecoder(props.Lc, props.Lp, props.Pb, (uint)props.DictionarySize);
         decoder.ResetState();
         byte[] output = new byte[input.Length];
         int outPos = 0;
@@ -214,7 +214,7 @@ public class DiagnosticTest
         encoder.Encode(input, cs);
         byte[] compressed = cs.ToArray();
 
-        var decoder = new LzmaDecoder(props.Lc, props.Lp, props.Pb);
+        var decoder = new LzmaDecoder(props.Lc, props.Lp, props.Pb, (uint)props.DictionarySize);
         decoder.ResetState();
         byte[] output = new byte[input.Length];
         int outPos = 0;
@@ -234,7 +234,7 @@ public class DiagnosticTest
         encoder.Encode(input, cs);
         byte[] compressed = cs.ToArray();
 
-        var decoder = new LzmaDecoder(props.Lc, props.Lp, props.Pb);
+        var decoder = new LzmaDecoder(props.Lc, props.Lp, props.Pb, (uint)props.DictionarySize);
         decoder.ResetState();
         byte[] output = new byte[5];
         int outPos = 0;

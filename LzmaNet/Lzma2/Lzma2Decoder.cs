@@ -17,16 +17,18 @@ internal sealed class Lzma2Decoder : IDisposable
     private LzmaDecoder? _lzmaDecoder;
     private int _lc, _lp, _pb;
     private bool _needProperties;
+    private readonly int _dictSize;
 
     /// <summary>
     /// Creates a new LZMA2 decoder with the given dictionary size.
     /// </summary>
     /// <param name="dictSize">Dictionary size in bytes (from the XZ block header).
-    /// Retained for API symmetry; the output buffer acts as the window.</param>
+    /// The output buffer acts as the window; this only bounds match distances.</param>
     public Lzma2Decoder(int dictSize)
     {
         if (dictSize < 1)
             throw new LzmaDataErrorException("Invalid LZMA2 dictionary size.");
+        _dictSize = dictSize;
         _needProperties = true;
     }
 
@@ -142,7 +144,7 @@ internal sealed class Lzma2Decoder : IDisposable
             {
                 // Allocate only when the literal-coder shape changes; otherwise
                 // the existing probability arrays are reused via ResetState.
-                _lzmaDecoder = new LzmaDecoder(_lc, _lp, _pb);
+                _lzmaDecoder = new LzmaDecoder(_lc, _lp, _pb, (uint)_dictSize);
             }
             else if (resetState)
             {

@@ -282,7 +282,7 @@ public class CoverageTests
         encoder.Encode(original.AsSpan(), compressedStream);
         byte[] compressed = compressedStream.ToArray();
 
-        var decoder = new LzmaDecoder(props.Lc, props.Lp, props.Pb);
+        var decoder = new LzmaDecoder(props.Lc, props.Lp, props.Pb, (uint)props.DictionarySize);
         byte[] output = new byte[original.Length];
         int outPos = 0;
         decoder.Decode(compressed.AsMemory(), 0, output, ref outPos, original.Length);
@@ -615,7 +615,7 @@ public class CoverageTests
         encoder.Encode(original.AsSpan(), compressedStream);
         byte[] compressed = compressedStream.ToArray();
 
-        var decoder = new LzmaDecoder(props.Lc, props.Lp, props.Pb);
+        var decoder = new LzmaDecoder(props.Lc, props.Lp, props.Pb, (uint)props.DictionarySize);
         byte[] output = new byte[original.Length];
         int outPos = 0;
         decoder.Decode(compressed.AsMemory(), 0, output, ref outPos, original.Length);
@@ -645,7 +645,7 @@ public class CoverageTests
         encoder.Encode(original.AsSpan(), compressedStream);
         byte[] compressed = compressedStream.ToArray();
 
-        var decoder = new LzmaDecoder(props.Lc, props.Lp, props.Pb);
+        var decoder = new LzmaDecoder(props.Lc, props.Lp, props.Pb, (uint)props.DictionarySize);
         byte[] output = new byte[original.Length];
         int outPos = 0;
         decoder.Decode(compressed.AsMemory(), 0, output, ref outPos, original.Length);
@@ -659,7 +659,7 @@ public class CoverageTests
     [Test]
     public Task LzmaDecoder_SetProperties_UpdatesDecoder()
     {
-        var decoder = new LzmaDecoder(3, 0, 2);
+        var decoder = new LzmaDecoder(3, 0, 2, 4096);
         decoder.SetProperties(4, 1, 3);
         return Task.CompletedTask;
     }
