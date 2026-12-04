@@ -23,6 +23,13 @@ namespace LzmaNet;
 /// smaller blocks (e.g. <see cref="XzCompressOptions.BlockSize"/> = 1 MB) seek more
 /// efficiently than single-block files, which require decoding the entire block.
 /// </para>
+/// <para>A cached block's check is verified before any of its data is returned. Blocks
+/// whose decoded or compressed size is too large for one array (over 2,147,483,591
+/// bytes) are not cached but decoded forward
+/// through a dictionary-sized window. Their data is returned before their check is
+/// verified at the block's end. A seek back that stays within the window's history (at
+/// least a dictionary; for a filtered block, the current chunk) is served from it, and
+/// one that goes further back decodes the block again from its start.</para>
 /// <para>Concatenated XZ streams (with optional stream padding) are supported.</para>
 /// <para>This class is not thread-safe.</para>
 /// <para>Usage example:</para>
@@ -35,7 +42,7 @@ namespace LzmaNet;
 public sealed class XzSeekableStream : Stream
 {
     private readonly record struct BlockEntry(
-        long CompressedOffset, long UncompressedOffset, long UncompressedSize, int CheckType);
+        long CompressedOffset, long UncompressedOffset, long UncompressedSize, int CheckType, long UnpaddedSize);
 
     private readonly Stream _baseStream;
     private readonly bool _leaveOpen;
@@ -48,6 +55,15 @@ public sealed class XzSeekableStream : Stream
     private byte[]? _cachedBlockBuffer;
     private int _cachedBlockLength;
     private bool _disposed;
+
+    // Blocks whose decoded or compressed size is above this are streamed (see StreamedBytesAt)
+    // instead of cached: the cached path holds each of them in one array.
+    private readonly long _maxCachedBlockSize;
+    private XzStreamingBlockDecoder? _streaming;
+    private int _streamingBlockIndex = -1;
+    private long _streamingInput;      // the decoder's position in the base stream
+    private long _chunkOffset;         // block offset of the decoder's current chunk
+    private int _chunkStart, _chunkLength;
 
     /// <summary>
     /// Initializes a new <see cref="XzSeekableStream"/> over the specified seekable
@@ -70,6 +86,7 @@ public sealed class XzSeekableStream : Stream
         var opts = options ?? XzDecompressOptions.Default;
         opts.Validate();
         _maxBlockOutputSize = opts.MaxOutputSize;
+        _maxCachedBlockSize = Math.Min(opts.MaxCachedBlockSize, Portable.ArrayMaxLength);
         _leaveOpen = leaveOpen;
 
         _totalUncompressedSize = ParseStreams();
@@ -137,12 +154,13 @@ public sealed class XzSeekableStream : Stream
         while (totalCopied < buffer.Length && _position < _totalUncompressedSize)
         {
             int blockIndex = FindBlock(_position);
-            EnsureBlockDecoded(blockIndex);
-
             var entry = _blocks[blockIndex];
-            int offsetInBlock = (int)(_position - entry.UncompressedOffset);
-            int toCopy = Math.Min(buffer.Length - totalCopied, _cachedBlockLength - offsetInBlock);
-            _cachedBlockBuffer.AsSpan(offsetInBlock, toCopy).CopyTo(buffer.Slice(totalCopied));
+            long offsetInBlock = _position - entry.UncompressedOffset;
+            ReadOnlySpan<byte> available = Math.Max(entry.UncompressedSize, entry.UnpaddedSize) > _maxCachedBlockSize
+                ? StreamedBytesAt(blockIndex, offsetInBlock)
+                : CachedBytesAt(blockIndex, (int)offsetInBlock);
+            int toCopy = Math.Min(buffer.Length - totalCopied, available.Length);
+            available[..toCopy].CopyTo(buffer.Slice(totalCopied));
             _position += toCopy;
             totalCopied += toCopy;
         }
@@ -193,6 +211,81 @@ public sealed class XzSeekableStream : Stream
         _cachedBlockBuffer = buffer;
         _cachedBlockLength = length;
         _cachedBlockIndex = blockIndex;
+    }
+
+    private ReadOnlySpan<byte> CachedBytesAt(int blockIndex, int offset)
+    {
+        EnsureBlockDecoded(blockIndex);
+        return _cachedBlockBuffer.AsSpan(offset, _cachedBlockLength - offset);
+    }
+
+    /// <summary>
+    /// Returns a streamed block's decoded bytes from <paramref name="offset"/> on (at least
+    /// one). Decodes forward from the current chunk, discarding what it passes. An offset
+    /// before what the decoder still holds restarts the block, re-reading it from the base
+    /// stream: an unfiltered block's window keeps at least a dictionary of output, a filtered
+    /// one only its current chunk (keeping more filtered output is possible but not done).
+    /// </summary>
+    private ReadOnlySpan<byte> StreamedBytesAt(int blockIndex, long offset)
+    {
+        long blockSize = _blocks[blockIndex].UncompressedSize;
+        try
+        {
+            if (_streamingBlockIndex != blockIndex
+                || offset < Math.Min(_chunkOffset, _chunkOffset + _chunkLength - _streaming!.RetainedOutput))
+                StartStreaming(blockIndex);
+            while (offset >= _chunkOffset + _chunkLength)
+            {
+                _chunkOffset += _chunkLength;
+                if (_baseStream.Position != _streamingInput)
+                    _baseStream.Position = _streamingInput; // a cached block was read in between
+                (_chunkStart, _chunkLength) = _streaming!.NextChunk();
+                // At the last byte, read the end marker and verify the check now: a later read
+                // may never come back to this block. That call leaves the chunk in Output.
+                if (_chunkLength < 0
+                    || (_chunkOffset + _chunkLength == blockSize && _streaming.NextChunk().Length >= 0))
+                    throw new LzmaDataErrorException("XZ block size does not match the index record.");
+                _streamingInput = _baseStream.Position;
+            }
+        }
+        catch
+        {
+            EndStreaming(); // the next read restarts the block (and fails the same way)
+            throw;
+        }
+        var decoder = _streaming!;
+        int ahead = (int)(_chunkOffset + _chunkLength - offset); // bytes from offset to the decoded end
+        if (decoder.RetainedOutput > 0) // unfiltered: the window ends with the decoded end
+            return decoder.Window.AsSpan(decoder.RetainedOutput - ahead, ahead);
+        return decoder.Output.AsSpan(_chunkStart + _chunkLength - ahead, ahead);
+    }
+
+    private void StartStreaming(int blockIndex)
+    {
+        var entry = _blocks[blockIndex];
+        byte[]? spareWindow = _streaming?.Window;
+        EndStreaming();
+        _baseStream.Position = entry.CompressedOffset;
+        byte[] header = XzBlock.ReadBlockHeaderBytes(_baseStream)
+            ?? throw new LzmaDataErrorException("Expected an XZ block, found the index indicator.");
+        var info = XzBlock.ParseBlockHeader(header);
+        if (info.UncompressedSize >= 0 && info.UncompressedSize != entry.UncompressedSize)
+            throw new LzmaDataErrorException(
+                $"XZ block size ({info.UncompressedSize}) does not match the index record ({entry.UncompressedSize}).");
+        // Declaring the index's size bounds the window and makes the decoder verify it.
+        _streaming = new XzStreamingBlockDecoder(_baseStream, header.Length,
+            info with { UncompressedSize = entry.UncompressedSize }, entry.CheckType, _maxBlockOutputSize, spareWindow);
+        _streamingBlockIndex = blockIndex;
+        _streamingInput = _baseStream.Position;
+    }
+
+    private void EndStreaming()
+    {
+        _streaming?.Dispose();
+        _streaming = null;
+        _streamingBlockIndex = -1;
+        _chunkOffset = 0;
+        _chunkLength = 0;
     }
 
     /// <summary>
@@ -280,7 +373,7 @@ public sealed class XzSeekableStream : Stream
                 // Zero-size blocks contribute no content — exclude them from the
                 // position map (they would stall the read loop).
                 if (uncompressed > 0)
-                    _blocks.Add(new BlockEntry(compressedOffset, uncompressedOffset, uncompressed, checkType));
+                    _blocks.Add(new BlockEntry(compressedOffset, uncompressedOffset, uncompressed, checkType, unpadded));
                 compressedOffset += (unpadded + 3) & ~3L;
                 uncompressedOffset += uncompressed;
             }
@@ -320,6 +413,7 @@ public sealed class XzSeekableStream : Stream
             if (disposing)
             {
                 ReturnCachedBuffer();
+                EndStreaming();
                 if (!_leaveOpen)
                     _baseStream.Dispose();
             }

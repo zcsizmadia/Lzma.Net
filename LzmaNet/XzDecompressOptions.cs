@@ -37,9 +37,15 @@ public sealed class XzDecompressOptions
     public IProgress<long>? Progress { get; set; }
 
     // Internal so tests can force the streaming paths; worth making public (e.g. MaxBlockBufferSize).
-    // Blocks without filters that decode to more than this (or are unsized) stream through a
-    // dictionary-sized window instead of one buffer per block.
+    // XzDecompressStream decodes blocks larger than this (unsized ones once their chunks pass it),
+    // filtered or not, through a dictionary-sized window instead of one buffer per block.
     internal long StreamingThreshold { get; set; } = 256L << 20;
+
+    // Internal so tests can force the streamed path. XzSeekableStream caches blocks up to this size
+    // whole and decodes larger ones forward through a dictionary-sized window. A public option
+    // (e.g. MaxCachedBlockSize) would bound memory, at the cost of re-decoding on seeks back and
+    // of returning data before its block's check is verified.
+    internal long MaxCachedBlockSize { get; set; } = Compatibility.Portable.ArrayMaxLength;
 
     /// <summary>
     /// Returns a default options instance (single-threaded, no output limit).

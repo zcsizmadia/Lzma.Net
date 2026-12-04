@@ -329,7 +329,7 @@ blocks are read with async I/O; decoding runs on worker threads).
 
 ### Large Blocks
 
-Blocks that decode to at most 256 MiB are decoded whole, so their integrity check is verified before any of their data is returned. Larger blocks without BCJ/Delta filters are decoded a chunk at a time through a window of about twice the dictionary size, so memory stays bounded however large the block is. This is the case for single-threaded `xz` output (`xz -T1`, older xz versions), which stores a whole file in one block. Like `xz -d`, such a block's data is returned as it is decoded, and corruption is reported by an `LzmaDataErrorException` at the end of the block, after earlier data was returned. Filtered blocks larger than 2 GiB are not supported.
+Blocks that decode to at most 256 MiB are decoded whole, so their integrity check is verified before any of their data is returned. Larger blocks, with or without BCJ/Delta filters, are decoded a chunk at a time through a window of about twice the dictionary size, so memory stays bounded however large the block is. This is the case for single-threaded `xz` output (`xz -T1`, older xz versions), which stores a whole file in one block. Like `xz -d`, such a block's data is returned as it is decoded, and corruption is reported by an `LzmaDataErrorException` at the end of the block, after earlier data was returned.
 
 ### Stream Properties
 
@@ -505,6 +505,15 @@ followed by `Read` decodes only the block containing the requested position (the
 most recent block is cached). Random-access granularity is the XZ block size, so
 files produced with a small `XzCompressOptions.BlockSize` seek most efficiently.
 Concatenated streams (with padding) are supported. Not thread-safe.
+
+A block is cached whole when both its decoded and its compressed size are at most
+`Array.MaxLength` (2,147,483,591 bytes); its integrity check is verified before any
+of its data is returned. A larger block is decoded forward through a window of about
+twice the dictionary size instead, so memory stays bounded. Its data is returned
+before its check is verified, and corruption is reported by an `LzmaDataErrorException`
+at the end of the block. A seek back within the data the window still holds (at least
+one dictionary; for a BCJ/Delta-filtered block, the current chunk of up to 2 MiB) is
+served from it; a seek further back decodes the block again from its start.
 
 ### Constructor
 
