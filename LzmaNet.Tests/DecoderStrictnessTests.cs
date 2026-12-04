@@ -4,6 +4,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 
 using LzmaNet.Check;
+using LzmaNet.Filters;
 
 using LzmaNet.Lzma;
 using LzmaNet.Lzma2;
@@ -360,5 +361,56 @@ public class LzmaChunkSizeInteropTests
         await proc.WaitForExitAsync();
 
         return (output.ToArray(), proc.ExitCode);
+    }
+}
+
+/// <summary>
+/// BCJ start offsets must be a multiple of the filter's instruction alignment,
+/// as liblzma requires (XZ Utils 5.8.5 adds a test file for this).
+/// </summary>
+public class BcjStartOffsetTests
+{
+    /// <summary>
+    /// tests/files/bad-1-powerpc-1.xz from XZ Utils 5.8.5 (0BSD): a PowerPC BCJ
+    /// filter whose start offset (21) is not a multiple of 4. liblzma rejects it.
+    /// </summary>
+    private static readonly byte[] BadPowerPcStartOffsetXz =
+    [
+        0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00, 0x00, 0x01, 0x69, 0x22, 0xDE, 0x36, 0x03, 0x01, 0x05, 0x04,
+        0x15, 0x00, 0x00, 0x00, 0x21, 0x01, 0x08, 0x00, 0x3C, 0x46, 0xCE, 0x93, 0x01, 0x00, 0x03, 0x48,
+        0x55, 0x55, 0x15, 0x00, 0x12, 0xDA, 0x58, 0xA5, 0x00, 0x01, 0x1C, 0x04, 0x6F, 0x2C, 0x9C, 0xC1,
+        0x90, 0x42, 0x99, 0x0D, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x59, 0x5A,
+    ];
+
+    [Test]
+    public async Task XzDecompressStream_MisalignedPowerPcStartOffset_Throws()
+    {
+        using var xz = new XzDecompressStream(new MemoryStream(BadPowerPcStartOffsetXz));
+        await Assert.That(() => xz.CopyTo(Stream.Null)).ThrowsExactly<LzmaDataErrorException>()
+            .WithMessageMatching("*start offset*");
+    }
+
+    [Test]
+    [Arguments(XzConstants.FilterIdX86, 1u)]
+    [Arguments(XzConstants.FilterIdPowerPc, 4u)]
+    [Arguments(XzConstants.FilterIdIa64, 16u)]
+    [Arguments(XzConstants.FilterIdArm, 4u)]
+    [Arguments(XzConstants.FilterIdArmThumb, 2u)]
+    [Arguments(XzConstants.FilterIdSparc, 4u)]
+    [Arguments(XzConstants.FilterIdArm64, 4u)]
+    [Arguments(XzConstants.FilterIdRiscV, 2u)]
+    public async Task BcjStartOffset_MustBeMultipleOfFilterAlignment(ulong filterId, uint alignment)
+    {
+        byte[] props = new byte[4];
+
+        BinaryPrimitives.WriteUInt32LittleEndian(props, alignment * 5);
+        await Assert.That(FilterFactory.GetStartPosition(filterId, props)).IsEqualTo(alignment * 5);
+
+        if (alignment > 1)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(props, alignment * 5 + alignment / 2);
+            await Assert.That(() => FilterFactory.GetStartPosition(filterId, props))
+                .ThrowsExactly<LzmaDataErrorException>();
+        }
     }
 }
