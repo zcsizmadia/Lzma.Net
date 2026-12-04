@@ -281,6 +281,38 @@ public class XzInteropTests
     }
 
     // ---------------------------------------------------------------
+    //  x86 BCJ filter on real machine code
+    // ---------------------------------------------------------------
+
+    /// <summary>Up to 4 MiB of System.Private.CoreLib.dll (ReadyToRun code).</summary>
+    private static byte[] MachineCode()
+    {
+        byte[] file = File.ReadAllBytes(typeof(object).Assembly.Location);
+        return file.AsSpan(0, Math.Min(file.Length, 4 << 20)).ToArray();
+    }
+
+    [Test]
+    public async Task LzmaNetCompress_XzDecompress_X86Filter()
+    {
+        byte[] original = MachineCode();
+        byte[] compressed = XzCompressor.Compress(original,
+            new XzCompressOptions { Preset = 1, Filter = XzFilterType.X86 });
+        byte[] decompressed = await XzDecompressAsync(compressed);
+        await Assert.That(decompressed.SequenceEqual(original)).IsTrue();
+    }
+
+    [Test]
+    [Arguments("--x86")]
+    [Arguments("--x86=start=4096")]
+    public async Task XzCompress_LzmaNetDecompress_X86Filter(string filterArgs)
+    {
+        byte[] original = MachineCode();
+        byte[] compressed = await XzCompressAsync(original, $"{filterArgs} --lzma2=preset=1");
+        byte[] decompressed = await XzCompressor.DecompressAsync(compressed);
+        await Assert.That(decompressed.SequenceEqual(original)).IsTrue();
+    }
+
+    // ---------------------------------------------------------------
     //  Helpers: shell out to the xz executable
     // ---------------------------------------------------------------
 
