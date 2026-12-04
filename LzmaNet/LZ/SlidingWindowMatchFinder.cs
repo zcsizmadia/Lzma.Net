@@ -127,8 +127,13 @@ internal abstract class SlidingWindowMatchFinder : IMatchFinder
         if (_streamPos > _bufferSize - incoming - _matchMaxLen)
         {
             // More data than the window needs at once (a one-shot encode of an
-            // input larger than the dictionary) — grow instead of sliding.
-            int newSize = Math.Max(_streamPos + incoming + _matchMaxLen + 4096, _bufferSize * 2);
+            // input larger than the dictionary) — grow instead of sliding. Sized in
+            // long: near the largest array these sums overflowed int.
+            long needed = (long)_streamPos + incoming + _matchMaxLen;
+            if (needed > Portable.ArrayMaxLength)
+                throw new LzmaException(
+                    $"The match finder needs {needed:N0} bytes, more than one array can hold. Use a smaller block.");
+            int newSize = (int)Math.Min(Math.Max(needed + 4096, 2L * _bufferSize), Portable.ArrayMaxLength);
             byte[] bigger = ArrayPool<byte>.Shared.Rent(newSize);
             Buffer.BlockCopy(_buffer, 0, bigger, 0, _streamPos);
             ArrayPool<byte>.Shared.Return(_buffer);
