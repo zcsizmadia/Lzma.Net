@@ -196,7 +196,7 @@ All tuning knobs are exposed through the `XzCompressOptions` class:
 | `Filter` | `XzFilterType` | `None` | Optional BCJ/Delta pre-compression filter (`X86`, `Arm64`, `Delta`, …). |
 | `DeltaDistance` | `int` | `1` | Byte distance for the Delta filter (1–256). |
 
-Decompression is configured through `XzDecompressOptions` (`Threads`, `MaxOutputSize`).
+Decompression is configured through `XzDecompressOptions` (`Threads`, `MaxOutputSize`, `BufferPool`).
 
 ### Preset dictionary sizes
 

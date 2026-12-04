@@ -159,6 +159,26 @@ public class NetFrameworkTests
         await Assert.That(back.SequenceEqual(original)).IsTrue();
     }
 
+    // ── XzDecompressOptions.BufferPool: drives ArrayPool<byte>.Create from the System.Buffers package ──
+
+    [Test]
+    public async Task DecodesThroughAPoolOfItsOwn()
+    {
+        byte[] original = Sample(3 * 1024 * 1024, seed: 37);
+
+        byte[] compressed = XzCompressor.Compress(
+            original, new XzCompressOptions { Preset = 0, Threads = 2, BlockSize = 1536 * 1024 });
+        foreach (int threads in new[] { 1, 2 })
+        {
+            var options = new XzDecompressOptions
+            {
+                Threads = threads,
+                BufferPool = System.Buffers.ArrayPool<byte>.Create(64 << 20, threads + 1),
+            };
+            await Assert.That(XzCompressor.Decompress(compressed, options).SequenceEqual(original)).IsTrue();
+        }
+    }
+
     // ── Seekable reads: drives the index parsing and its range slicing ──
 
     [Test]

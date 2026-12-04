@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: 0BSD
 
+using System.Buffers;
+
 namespace LzmaNet;
 
 /// <summary>
@@ -36,10 +38,36 @@ public sealed class XzDecompressOptions
     /// </summary>
     public IProgress<long>? Progress { get; set; }
 
+    /// <summary>
+    /// Pool that decoded block buffers (and copies of compressed blocks) are rented
+    /// from and returned to. Default is <see cref="ArrayPool{T}.Shared"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>The shared pool reuses buffers across streams, which suits a server that
+    /// decodes many files. Its large arrays stay resident after the streams are
+    /// disposed, until later gen-2 collections trim them.</para>
+    /// <para>An application that wants nothing kept after decoding can pass a pool of
+    /// its own and drop it when done, for example
+    /// <c>ArrayPool&lt;byte&gt;.Create(maxArrayLength: 64 &lt;&lt; 20, maxArraysPerBucket: threads + 1)</c>.
+    /// The default <c>maxArrayLength</c> of <see cref="ArrayPool{T}.Create()"/> is 1 MiB, so
+    /// with it larger buffers are allocated rather than pooled.</para>
+    /// <para>With <see cref="Threads"/> above 1 the pool is used from several threads at
+    /// once. Every array rented from it is returned to it exactly once, by the end of
+    /// the stream, a failed read, or Dispose. <see cref="XzSeekableStream"/> keeps the
+    /// last block it decoded whole until Dispose.</para>
+    /// </remarks>
+    public ArrayPool<byte> BufferPool { get; set; } = ArrayPool<byte>.Shared;
+
     // Internal so tests can force the streaming paths; worth making public (e.g. MaxBlockBufferSize).
-    // Blocks without filters that decode to more than this (or are unsized) stream through a
-    // dictionary-sized window instead of one buffer per block.
+    // XzDecompressStream decodes blocks larger than this (unsized ones once their chunks pass it),
+    // filtered or not, through a dictionary-sized window instead of one buffer per block.
     internal long StreamingThreshold { get; set; } = 256L << 20;
+
+    // Internal so tests can force the streamed path. XzSeekableStream caches blocks up to this size
+    // whole and decodes larger ones forward through a dictionary-sized window. A public option
+    // (e.g. MaxCachedBlockSize) would bound memory, at the cost of re-decoding on seeks back and
+    // of returning data before its block's check is verified.
+    internal long MaxCachedBlockSize { get; set; } = Compatibility.Portable.ArrayMaxLength;
 
     /// <summary>
     /// Returns a default options instance (single-threaded, no output limit).
@@ -55,6 +83,8 @@ public sealed class XzDecompressOptions
             throw new ArgumentOutOfRangeException(nameof(Threads), "Threads must be >= 0.");
         if (MaxOutputSize < 1)
             throw new ArgumentOutOfRangeException(nameof(MaxOutputSize), "MaxOutputSize must be positive.");
+        if (BufferPool == null)
+            throw new ArgumentNullException(nameof(BufferPool));
     }
 
     internal int ResolvedThreads => Threads == 0 ? Environment.ProcessorCount : Threads;

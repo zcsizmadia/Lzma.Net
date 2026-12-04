@@ -144,6 +144,8 @@ public sealed class XzCompressOptions
             throw new ArgumentOutOfRangeException(nameof(Filter));
         if (Filter == XzFilterType.Delta && (DeltaDistance < 1 || DeltaDistance > 256))
             throw new ArgumentOutOfRangeException(nameof(DeltaDistance), "Delta distance must be 1-256.");
+        if (!Portable.IsDefined(CheckType))
+            throw new ArgumentOutOfRangeException(nameof(CheckType));
     }
 
     /// <summary>
@@ -176,7 +178,7 @@ public sealed class XzCompressOptions
         XzCheckType.Crc32 => XzConstants.CheckCrc32,
         XzCheckType.Crc64 => XzConstants.CheckCrc64,
         XzCheckType.Sha256 => XzConstants.CheckSha256,
-        _ => XzConstants.CheckCrc64
+        _ => throw new ArgumentOutOfRangeException(nameof(CheckType)),
     };
 }
 
