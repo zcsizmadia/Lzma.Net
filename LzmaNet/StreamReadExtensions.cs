@@ -48,4 +48,40 @@ internal static class StreamReadExtensions
             offset += read;
         }
     }
+
+    /// <summary>
+    /// Copies the rest of <paramref name="stream"/> into <paramref name="destination"/>,
+    /// throwing <see cref="LzmaException"/> rather than growing it past Array.MaxLength,
+    /// where a <see cref="MemoryStream"/> fails with "Stream was too long": an
+    /// <see cref="IOException"/> that reads as a storage failure.
+    /// </summary>
+    public static void CopyToMemory(this Stream stream, MemoryStream destination, string tooLargeMessage)
+    {
+        byte[] chunk = new byte[81920];
+        int read;
+        while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
+        {
+            EnsureFits(destination, read, tooLargeMessage);
+            destination.Write(chunk, 0, read);
+        }
+    }
+
+    /// <inheritdoc cref="CopyToMemory(Stream, MemoryStream, string)"/>
+    public static async ValueTask CopyToMemoryAsync(this Stream stream, MemoryStream destination,
+        string tooLargeMessage, CancellationToken cancellationToken)
+    {
+        byte[] chunk = new byte[81920];
+        int read;
+        while ((read = await stream.ReadAsync(chunk.AsMemory(), cancellationToken).ConfigureAwait(false)) > 0)
+        {
+            EnsureFits(destination, read, tooLargeMessage);
+            destination.Write(chunk, 0, read);
+        }
+    }
+
+    private static void EnsureFits(MemoryStream destination, int count, string tooLargeMessage)
+    {
+        if (destination.Length + count > Portable.ArrayMaxLength)
+            throw new LzmaException(tooLargeMessage);
+    }
 }
