@@ -73,6 +73,28 @@ internal ref struct RangeDecoder
             throw new LzmaDataErrorException("Invalid range decoder initial byte.");
 
         _pos++;
+        ReadInitCode(input);
+    }
+
+    /// <summary>
+    /// Initializes the range decoder from a MicroLZMA frame, whose first byte holds
+    /// the bitwise-negated LZMA properties byte in place of the range coder's 0x00
+    /// byte. That byte is skipped unchecked (the caller decodes it); liblzma's
+    /// <c>microlzma_decoder.c</c> feeds its LZMA decoder a dummy 0x00 byte instead.
+    /// Reads the initial 5 bytes.
+    /// </summary>
+    public void InitMicroLzma(ReadOnlySpan<byte> input)
+    {
+        if (input.Length < 5)
+            throw new LzmaDataErrorException("Truncated range coder init sequence.");
+
+        _buffer = input;
+        _pos = 1;
+        ReadInitCode(input);
+    }
+
+    private void ReadInitCode(ReadOnlySpan<byte> input)
+    {
         _code = 0;
         _range = 0xFFFFFFFF;
         for (int i = 0; i < 4; i++)

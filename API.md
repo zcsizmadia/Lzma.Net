@@ -591,6 +591,58 @@ dec.CopyTo(output);
 
 ---
 
+## MicroLzma
+
+```csharp
+public static class MicroLzma
+```
+
+Support for the **MicroLZMA format**, the LZMA1 variant used by the EROFS file
+system and produced by liblzma's `lzma_microlzma_encoder`. A frame is a raw LZMA1
+range-coded stream whose first byte (always `0x00` in plain LZMA) is replaced with
+the bitwise negation of the LZMA properties byte (lc/lp/pb). It has no header, no
+size fields and no end marker: the frame length, the uncompressed size and the
+dictionary size are stored by the caller, as EROFS does in its metadata.
+
+#### Decode
+
+```csharp
+public static int Decode(ReadOnlySpan<byte> input, Span<byte> output,
+                         int dictionarySize, bool exactSize = true)
+```
+
+Decodes one frame into `output` and returns the number of bytes written, which
+on success is always `output.Length`. `output` also serves as the dictionary
+window, so no separate dictionary buffer is allocated.
+
+| Parameter | Description |
+|-----------|-------------|
+| `input` | The whole frame: exactly the bytes the encoder produced, no more. |
+| `output` | Receives the decoded data. Its length is the uncompressed size to decode. |
+| `dictionarySize` | The dictionary size the frame was encoded with. A match reaching further back is a data error. As in liblzma, values below 4096 count as 4096 and others are rounded up to a multiple of 16. If it isn't known, the uncompressed size is a safe value. |
+| `exactSize` | `true` (default): `output.Length` is the frame's exact uncompressed size, and the frame must decode to exactly that many bytes and end exactly at the end of `input`. `false`: the frame may decode to more; decoding stops once `output` is full and the rest of the frame is not read (liblzma's `uncomp_size_is_exact = false`, the kernel's partial decoding in EROFS). |
+
+**Throws:** `LzmaDataErrorException` if the frame is corrupt or truncated, its
+properties byte is invalid (lc + lp must be at most 4, pb at most 4), a match
+reaches beyond the dictionary size, or, with `exactSize`, the frame does not
+decode to exactly `output.Length` bytes or has bytes left over.
+`ArgumentOutOfRangeException` if `dictionarySize` is negative.
+
+**Example:**
+
+```csharp
+// One EROFS pcluster: the compressed frame and the sizes from the metadata.
+byte[] frame = ReadPcluster(...);
+var output = new byte[decodedLength];
+MicroLzma.Decode(frame, output, dictionarySize: 1 << 16);
+
+// Only the first 4 KiB of a frame that decodes to more (partial decoding).
+var head = new byte[4096];
+MicroLzma.Decode(frame, head, dictionarySize: 1 << 16, exactSize: false);
+```
+
+---
+
 ## XzFilterType
 
 ```csharp
