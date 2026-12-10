@@ -156,13 +156,14 @@ public class MicroLzmaTests
         byte[] input = TextData(3000, 3);
         byte[] frame = OwnFrame(input);
 
+        var mismatched = new List<int>();
         for (int size = 0; size <= input.Length; size++)
         {
             byte[] output = Decode(frame, size, 1 << 16, exactSize: false);
             if (!output.AsSpan().SequenceEqual(input.AsSpan(0, size)))
-                throw new InvalidOperationException($"Prefix of {size} bytes differs.");
+                mismatched.Add(size);
         }
-        await Assert.That(true).IsTrue();
+        await Assert.That(mismatched).IsEmpty();
     }
 
     [Test]

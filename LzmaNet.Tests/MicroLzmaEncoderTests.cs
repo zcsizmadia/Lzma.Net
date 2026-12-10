@@ -81,6 +81,7 @@ public class MicroLzmaEncoderTests
     {
         byte[] text = TextData(5000, 21);
         byte[] random = RandomData(500, 22);
+        int frames = 0;
         foreach (var options in new[]
                  {
                      new MicroLzmaOptions { Preset = 1, DictionarySize = 4096 },
@@ -95,10 +96,12 @@ public class MicroLzmaEncoderTests
                     var output = new byte[size];
                     int written = encoder.Encode(input, output, out int consumed);
                     CheckFrame(output.AsSpan(0, written).ToArray(), size, input, consumed, 4096);
+                    frames++;
                 }
             }
         }
-        await Assert.That(true).IsTrue();
+        // CheckFrame throws on the first bad frame; this confirms the loops ran.
+        await Assert.That(frames).IsEqualTo(2 * (300 - 6 + 1) * 2);
     }
 
     [Test]
