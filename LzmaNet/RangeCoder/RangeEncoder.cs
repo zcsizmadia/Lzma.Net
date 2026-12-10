@@ -22,8 +22,8 @@ internal sealed class RangeEncoder
     private uint _range;
     private uint _cacheSize;
     private byte _cache;
-    private readonly Stream _output;
-    private readonly byte[] _outBuffer = new byte[kOutBufferSize];
+    private readonly Stream? _output; // null: writing into a caller-supplied buffer
+    private readonly byte[] _outBuffer;
     private int _outPos;
     private long _bytesWritten;
 
@@ -31,11 +31,36 @@ internal sealed class RangeEncoder
     public long BytesWritten => _bytesWritten;
 
     /// <summary>
+    /// Total output size if the stream were flushed now: the bytes written plus the
+    /// pending cache bytes plus the 4 further bytes a flush produces (liblzma's
+    /// <c>rc_pending</c> + out_total).
+    /// </summary>
+    public long FlushedSize => _bytesWritten + _cacheSize + 4;
+
+    /// <summary>
     /// Initializes a new range encoder writing to the specified output stream.
     /// </summary>
     public RangeEncoder(Stream output)
     {
         _output = output;
+        _outBuffer = new byte[kOutBufferSize];
+        _low = 0;
+        _range = 0xFFFFFFFF;
+        _cacheSize = 1;
+        _cache = 0;
+        _bytesWritten = 0;
+    }
+
+    /// <summary>
+    /// Initializes a new range encoder writing directly into <paramref name="buffer"/>,
+    /// with no stream behind it, so that <see cref="Restore"/> can take back bytes.
+    /// The caller must size the buffer so it never fills up; the encoder throws
+    /// rather than wrap around.
+    /// </summary>
+    public RangeEncoder(byte[] buffer)
+    {
+        _output = null;
+        _outBuffer = buffer;
         _low = 0;
         _range = 0xFFFFFFFF;
         _cacheSize = 1;
@@ -46,7 +71,7 @@ internal sealed class RangeEncoder
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteByteBuffered(byte b)
     {
-        if (_outPos == kOutBufferSize)
+        if (_outPos == _outBuffer.Length)
             FlushBuffer();
         _outBuffer[_outPos++] = b;
         _bytesWritten++;
@@ -54,11 +79,61 @@ internal sealed class RangeEncoder
 
     private void FlushBuffer()
     {
+        if (_output is null)
+        {
+            // Buffer mode keeps everything in _outBuffer; a full buffer means the
+            // caller under-sized it.
+            if (_outPos == _outBuffer.Length)
+                throw new InvalidOperationException("Range encoder output buffer is full.");
+            return;
+        }
         if (_outPos > 0)
         {
             _output.Write(_outBuffer, 0, _outPos);
             _outPos = 0;
         }
+    }
+
+    /// <summary>The range coder's state at a symbol boundary; see <see cref="Save"/>.</summary>
+    public readonly struct Checkpoint
+    {
+        internal readonly ulong Low;
+        internal readonly uint Range;
+        internal readonly uint CacheSize;
+        internal readonly byte Cache;
+        internal readonly int OutPos;
+        internal readonly long BytesWritten;
+
+        internal Checkpoint(ulong low, uint range, uint cacheSize, byte cache, int outPos, long bytesWritten)
+        {
+            Low = low;
+            Range = range;
+            CacheSize = cacheSize;
+            Cache = cache;
+            OutPos = outPos;
+            BytesWritten = bytesWritten;
+        }
+    }
+
+    /// <summary>Captures the coder state, for <see cref="Restore"/>. Buffer mode only.</summary>
+    public Checkpoint Save() => new(_low, _range, _cacheSize, _cache, _outPos, _bytesWritten);
+
+    /// <summary>
+    /// Returns the coder to a state captured by <see cref="Save"/>, discarding every
+    /// bit encoded since; a flush then ends the stream as if they were never encoded.
+    /// Used for output-size-limited encoding (liblzma's <c>rc_forget</c>). Only valid
+    /// in buffer mode, where no byte written since the checkpoint has left the buffer.
+    /// </summary>
+    public void Restore(in Checkpoint checkpoint)
+    {
+        if (_output is not null)
+            throw new InvalidOperationException("Restore needs a buffer-backed range encoder.");
+        _low = checkpoint.Low;
+        _range = checkpoint.Range;
+        _cacheSize = checkpoint.CacheSize;
+        _cache = checkpoint.Cache;
+        _outPos = checkpoint.OutPos;
+        _bytesWritten = checkpoint.BytesWritten;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

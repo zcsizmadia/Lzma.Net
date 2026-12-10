@@ -604,6 +604,18 @@ the bitwise negation of the LZMA properties byte (lc/lp/pb). It has no header, n
 size fields and no end marker: the frame length, the uncompressed size and the
 dictionary size are stored by the caller, as EROFS does in its metadata.
 
+#### Encode
+
+```csharp
+public static int Encode(ReadOnlySpan<byte> input, Span<byte> output,
+                         MicroLzmaOptions? options, out int bytesConsumed)
+```
+
+Encodes as much of `input` as fits in `output` as one frame and returns the frame
+length; `bytesConsumed` is how much of `input` the frame holds. Same behavior as
+[`MicroLzmaEncoder.Encode`](#microlzmaencoder), which it calls with a throwaway
+encoder: for many frames, keep a `MicroLzmaEncoder` instead.
+
 #### Decode
 
 ```csharp
@@ -640,6 +652,87 @@ MicroLzma.Decode(frame, output, dictionarySize: 1 << 16);
 var head = new byte[4096];
 MicroLzma.Decode(frame, head, dictionarySize: 1 << 16, exactSize: false);
 ```
+
+---
+
+## MicroLzmaEncoder
+
+```csharp
+public sealed class MicroLzmaEncoder : IDisposable
+```
+
+Encodes MicroLZMA frames into a fixed-size output, like liblzma's
+`lzma_microlzma_encoder`, reusing its match finder, probability tables and
+buffers between calls. Not thread-safe: use one instance per thread.
+
+```csharp
+public MicroLzmaEncoder(MicroLzmaOptions? options = null)
+public MicroLzmaOptions Options { get; set; }
+public int Encode(ReadOnlySpan<byte> input, Span<byte> output, out int bytesConsumed)
+public void Dispose()
+```
+
+`Options` is read and validated at every `Encode` call, so it can change between
+calls. Calls whose options select the same encoder settings reuse everything;
+changing the dictionary size, lc/lp/pb, or to a preset with a different match
+finder or parser reallocates.
+
+**`Encode`** fills `output` with one frame holding as much of `input` as fits,
+and returns the frame length:
+
+- `output.Length` is the size limit (for example the EROFS pcluster size). It
+  must be at least 6 bytes, as in liblzma; shorter throws `ArgumentException`.
+- `bytesConsumed` is exact: decoding the frame gives `input[..bytesConsumed]`.
+- "Output filled, input partly consumed" and "all input consumed, output not
+  filled" are both normal results. When the output fills, a few bytes may stay
+  unused because the next symbol would not fit. If no input fits at all, the
+  result is a valid 5-byte frame with `bytesConsumed` 0.
+- Each call is independent and deterministic: the same input, options and output
+  length always give the same frame and `bytesConsumed`, so binary-searching
+  input spans against a frame size is well-defined.
+- The whole `input` is read into the encoder's window even when only part fits,
+  so pass no more than you want considered.
+
+**Example:**
+
+```csharp
+var options = new MicroLzmaOptions { Preset = 9, Extreme = true, DictionarySize = 1 << 16 };
+using var encoder = new MicroLzmaEncoder(options);
+
+var pcluster = new byte[4096];
+int pos = 0;
+while (pos < data.Length)
+{
+    int frameLength = encoder.Encode(data.AsSpan(pos), pcluster, out int consumed);
+    WriteFrame(pcluster.AsSpan(0, frameLength), uncompressedSize: consumed);
+    pos += consumed;
+}
+```
+
+---
+
+## MicroLzmaOptions
+
+```csharp
+public sealed class MicroLzmaOptions
+```
+
+| Property | Default | Description |
+|----------|---------|-------------|
+| `Preset` | 6 | 0-9, as in xz: selects the match finder and parser. Unlike `XzCompressOptions.Preset`, it does not set the dictionary size. |
+| `Extreme` | false | Slower, better matches (`xz -e`). erofs-utils' level 109 is `Preset = 9, Extreme = true`. |
+| `Lc` | 3 | Literal context bits, 0-4. |
+| `Lp` | 0 | Literal position bits, 0-4; `Lc + Lp` must be at most 4. |
+| `Pb` | 2 | Position bits, 0-4. |
+| `DictionarySize` | 8 MB | 4 KB to 512 MB. Matches never reach further back. Not stored in the frame: keep it and pass it to `MicroLzma.Decode`. EROFS's limit is 8 MB. |
+
+`Validate()` throws `ArgumentOutOfRangeException` for a setting out of range.
+The defaults are the EROFS ones (3/0/2, 8 MB).
+
+Each `Encode` call resets the match finder, whose tables grow with the
+dictionary, as liblzma's do. For small frames a dictionary near the input size
+is much faster: with 4 KiB frames, an 8 MB dictionary makes each call several
+times slower than 64 KB, for the same output.
 
 ---
 

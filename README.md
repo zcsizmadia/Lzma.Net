@@ -24,7 +24,7 @@ A **native C# implementation** of the XZ/LZMA2/LZMA compression format. No nativ
 - **Presets 0–9** — matching `xz`'s levels: the same dictionary sizes, match finders and parser settings. Presets 0–3 use xz's fast-mode parser over a hash chain; 4–9 use a BT4 match finder with price-based **optimal parsing**, for output within ~1.6% of `xz`'s size at every level
 - **Extreme mode** — equivalent to `xz -e`, spends more CPU time for better compression
 - **Legacy `.lzma` format** — `LzmaAloneCompressStream` / `LzmaAloneDecompressStream` for the LZMA-alone format (7-Zip / `xz --format=lzma` compatible, including unknown-size streams)
-- **MicroLZMA decoding** — `MicroLzma.Decode` reads the headerless LZMA1 frames used by the EROFS file system (liblzma's `lzma_microlzma_encoder` format), including partial decoding
+- **MicroLZMA** — the headerless LZMA1 frames used by the EROFS file system (liblzma's `lzma_microlzma_encoder` format): `MicroLzmaEncoder` fills a fixed-size output (such as a 4 KiB pcluster) with as much input as fits, and `MicroLzma.Decode` reads frames back, including partial decoding
 - **Progress reporting** — `IProgress<long>` hooks on both compression and decompression options
 - **Integrity checks** — CRC32, CRC64, SHA-256, or no check
 - **Concatenated streams** — reads multiple XZ streams appended back-to-back
@@ -171,15 +171,22 @@ var options = new XzDecompressOptions
 byte[] data = XzCompressor.Decompress(untrustedBytes, options);
 ```
 
-### Decode a MicroLZMA (EROFS) frame
+### Fill fixed-size MicroLZMA (EROFS) frames
 
 ```csharp
 using LzmaNet;
 
-// The frame length, decoded size and dictionary size come from the
-// container's metadata: MicroLZMA frames carry none of them.
-var output = new byte[decodedLength];
-MicroLzma.Decode(frame, output, dictionarySize: 1 << 16);
+// One encoder for many frames: it reuses its buffers between calls.
+var options = new MicroLzmaOptions { Preset = 6, DictionarySize = 1 << 16 };
+using var encoder = new MicroLzmaEncoder(options);
+
+var pcluster = new byte[4096];
+int frameLength = encoder.Encode(data, pcluster, out int consumed);
+// The frame holds data[..consumed]. MicroLZMA frames store no sizes:
+// keep frameLength, consumed and the dictionary size in your metadata.
+
+var decoded = new byte[consumed];
+MicroLzma.Decode(pcluster.AsSpan(0, frameLength), decoded, options.DictionarySize);
 ```
 
 ### ASP.NET — decompress an upload on the fly
@@ -225,7 +232,7 @@ Decompression is configured through `XzDecompressOptions` (`Threads`, `MaxOutput
 
 ## Interoperability
 
-Output is fully compatible with the standard `xz` tool and any other XZ-compliant decoder. The test suite validates round-trip interoperability with the `xz` CLI in both directions, and checks MicroLZMA decoding against liblzma's `lzma_microlzma_encoder` / `lzma_microlzma_decoder` (when the system liblzma can be loaded; set `LZMANET_LIBLZMA` to its path otherwise).
+Output is fully compatible with the standard `xz` tool and any other XZ-compliant decoder. The test suite validates round-trip interoperability with the `xz` CLI in both directions, and checks MicroLZMA frames in both directions against liblzma's `lzma_microlzma_encoder` / `lzma_microlzma_decoder` (when the system liblzma can be loaded; set `LZMANET_LIBLZMA` to its path otherwise).
 
 ## Architecture
 
@@ -234,7 +241,7 @@ LzmaNet is structured as a set of layered codecs, all implemented in pure C#:
 ```
 XzCompressor / XzCompressStream / XzDecompressStream / XzSeekableStream   (public API)
 LzmaAloneCompressStream / LzmaAloneDecompressStream   (legacy .lzma format)
-MicroLzma   (headerless LZMA1 frames, EROFS)
+MicroLzma / MicroLzmaEncoder   (headerless LZMA1 frames, EROFS)
   └─ XZ container format   (header, block, index, footer)
        └─ LZMA2 codec      (chunked wrapper over LZMA)
             └─ LZMA codec  (LZ77 + adaptive range coding)

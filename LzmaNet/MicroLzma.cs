@@ -6,8 +6,8 @@ using LzmaNet.RangeCoder;
 namespace LzmaNet;
 
 /// <summary>
-/// Decodes the MicroLZMA format, the LZMA1 variant used by the EROFS file system and
-/// produced by liblzma's <c>lzma_microlzma_encoder</c>.
+/// Encodes and decodes the MicroLZMA format, the LZMA1 variant used by the EROFS file
+/// system and produced by liblzma's <c>lzma_microlzma_encoder</c>.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -18,12 +18,35 @@ namespace LzmaNet;
 /// size separately, as EROFS does in its on-disk metadata.
 /// </para>
 /// <para>
-/// Decoding follows liblzma's <c>lzma_microlzma_decoder</c> and the Linux kernel's
-/// <c>xz_dec_microlzma_run</c>.
+/// Encoding fills a fixed-size output with as much input as fits, like liblzma's
+/// <c>lzma_microlzma_encoder</c>; see <see cref="MicroLzmaEncoder"/>, which reuses its
+/// allocations across calls. Decoding follows liblzma's <c>lzma_microlzma_decoder</c>
+/// and the Linux kernel's <c>xz_dec_microlzma_run</c>.
 /// </para>
 /// </remarks>
 public static class MicroLzma
 {
+    /// <summary>
+    /// Encodes as much of <paramref name="input"/> as fits in <paramref name="output"/>
+    /// as one MicroLZMA frame. For many frames, use a <see cref="MicroLzmaEncoder"/>
+    /// instead: it reuses its allocations.
+    /// </summary>
+    /// <param name="input">The data to encode; the frame covers a prefix of it.</param>
+    /// <param name="output">Receives the frame; its length is the size limit. At
+    /// least 6 bytes.</param>
+    /// <param name="options">Encoder settings, or null for the defaults.</param>
+    /// <param name="bytesConsumed">How many bytes of <paramref name="input"/> the frame encodes.</param>
+    /// <returns>The frame length.</returns>
+    /// <remarks>See <see cref="MicroLzmaEncoder.Encode"/> for the details.</remarks>
+    /// <exception cref="ArgumentException"><paramref name="output"/> is shorter than 6 bytes.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">An option is out of range.</exception>
+    public static int Encode(ReadOnlySpan<byte> input, Span<byte> output,
+                             MicroLzmaOptions? options, out int bytesConsumed)
+    {
+        using var encoder = new MicroLzmaEncoder(options);
+        return encoder.Encode(input, output, out bytesConsumed);
+    }
+
     /// <summary>
     /// Decodes one MicroLZMA frame into <paramref name="output"/>.
     /// </summary>
