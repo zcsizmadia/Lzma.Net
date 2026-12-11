@@ -77,10 +77,11 @@ public sealed class LzmaAloneCompressStream : Stream
 
     /// <summary>
     /// Largest input this stream can compress. The whole input is buffered into
-    /// a single array before encoding, so the limit is the longest array the
-    /// runtime allows. Use <see cref="XzCompressStream"/> for larger inputs.
+    /// a single array before encoding, and the match finder's copy of it needs
+    /// 273 bytes of room past its end, so the limit is that much below the longest
+    /// array the runtime allows. Use <see cref="XzCompressStream"/> for larger inputs.
     /// </summary>
-    public static int MaxInputSize => Portable.ArrayMaxLength;
+    public static int MaxInputSize => Portable.ArrayMaxLength - LzmaConstants.kMatchMaxLen;
 
     /// <summary>
     /// Throws when the input would grow past <see cref="MaxInputSize"/>. Checked

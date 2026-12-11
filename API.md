@@ -29,6 +29,12 @@ Compresses `data` into XZ format and returns the compressed bytes.
 
 **Returns:** `byte[]` — the XZ compressed output.
 
+**Exceptions:**
+
+| Exception | Condition |
+|-----------|-----------|
+| `LzmaException` | The compressed output does not fit in one array (about 2 GiB). Use `XzCompressStream`. |
+
 **Example:**
 
 ```csharp
@@ -56,6 +62,12 @@ Asynchronously compresses `data` into XZ format. Uses `ReadOnlyMemory<byte>` ins
 | `cancellationToken` | `CancellationToken` | Token to cancel the operation. |
 
 **Returns:** `Task<byte[]>` — the XZ compressed output.
+
+**Exceptions:**
+
+| Exception | Condition |
+|-----------|-----------|
+| `LzmaException` | The compressed output does not fit in one array (about 2 GiB). Use `XzCompressStream`. |
 
 **Example:**
 

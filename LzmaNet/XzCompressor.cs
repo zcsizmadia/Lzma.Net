@@ -22,13 +22,14 @@ public static class XzCompressor
     /// <param name="data">The uncompressed data.</param>
     /// <param name="options">Compression options. When <c>null</c>, uses default settings (preset 6, CRC64, single-threaded).</param>
     /// <returns>A byte array containing the XZ compressed data.</returns>
+    /// <exception cref="LzmaException">The compressed data does not fit in one array (about 2 GiB).</exception>
     public static byte[] Compress(ReadOnlySpan<byte> data, XzCompressOptions? options = null)
     {
         // The effective dictionary is capped per block by XzCompressStream, so
         // a small input gets a small dictionary here too, without this path
         // needing to rewrite the caller's options.
         var opts = options ?? XzCompressOptions.Default;
-        using var output = new MemoryStream();
+        using var output = new ArrayOutput();
         using (var xz = new XzCompressStream(output, opts, leaveOpen: true))
         {
             xz.Write(data);
@@ -43,10 +44,11 @@ public static class XzCompressor
     /// <param name="options">Compression options. When <c>null</c>, uses default settings (preset 6, CRC64, single-threaded).</param>
     /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
     /// <returns>A task containing a byte array of the XZ compressed data.</returns>
+    /// <exception cref="LzmaException">The compressed data does not fit in one array (about 2 GiB).</exception>
     public static async Task<byte[]> CompressAsync(ReadOnlyMemory<byte> data, XzCompressOptions? options = null, CancellationToken cancellationToken = default)
     {
         var opts = options ?? XzCompressOptions.Default;
-        var output = new MemoryStream();
+        var output = new ArrayOutput();
         var xz = new XzCompressStream(output, opts, leaveOpen: true);
         await using (xz.ConfigureAwait(false))
         {
@@ -166,5 +168,33 @@ public static class XzCompressor
             throw new ArgumentOutOfRangeException(nameof(uncompressedSize),
                 "Uncompressed size is too large.");
         return uncompressedSize + overhead;
+    }
+
+    /// <summary>
+    /// The output of a one-shot compression, returned as one array: refuses to grow past
+    /// the largest one with an <see cref="LzmaException"/>, where a plain MemoryStream
+    /// throws IOException or OutOfMemoryException. Every write of a MemoryStream subclass,
+    /// span and async ones included, goes through <see cref="Write(byte[], int, int)"/>.
+    /// </summary>
+    private sealed class ArrayOutput : MemoryStream
+    {
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            EnsureFits(count);
+            base.Write(buffer, offset, count);
+        }
+
+        public override void WriteByte(byte value)
+        {
+            EnsureFits(1);
+            base.WriteByte(value);
+        }
+
+        private void EnsureFits(int count)
+        {
+            if (Position + count > Portable.ArrayMaxLength)
+                throw new LzmaException(
+                    "The compressed data does not fit in one array; write it through XzCompressStream.");
+        }
     }
 }
