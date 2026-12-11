@@ -251,15 +251,21 @@ public class CompressStreamFailureTests
     [Test]
     public async Task DisposeAsync_AfterAFailedWrite_DoesNotBlockOnEncodesInFlight()
     {
-        const int block = 4 << 20;
-        // Block 1 is zeros and encodes at once; blocks 2-5 are noise and take far longer.
+        const int block = 64 * 1024;
         byte[] data = new byte[5 * block];
-        new Random(9).NextBytes(data.AsSpan(block));
+        new Random(9).NextBytes(data);
         var sink = new FailOnceStream(failingWrite: 2); // writing block 1 fails
+        // Block 1 encodes at once; blocks 2-4 are held until DisposeAsync has returned, so
+        // they are still in flight then however busy the machine. (Timed by their size, they
+        // could finish first on a loaded runner, and DisposeAsync then rightly completed at once.)
+        var encodes = new HoldAllButFirstScheduler();
         var xz = new XzCompressStream(sink,
-            new XzCompressOptions { Preset = 6, Threads = 4, BlockSize = block }, leaveOpen: true);
+            new XzCompressOptions { Preset = 6, Threads = 4, BlockSize = block }, leaveOpen: true)
+        {
+            EncodeScheduler = encodes,
+        };
 
-        // Enqueuing block 5 writes block 1, which fails while blocks 2-4 still encode.
+        // Enqueuing block 5 writes block 1, which fails while blocks 2-4 are held.
         // A sync Write, and no await before DisposeAsync: the failure must not wait
         // for a thread-pool continuation queued behind those encodes on a busy runner.
         Exception? writeError = null;
@@ -272,11 +278,58 @@ public class CompressStreamFailureTests
             writeError = e;
         }
 
+        // A DisposeAsync that blocks on blocks 2-4 would wait for the release below; the
+        // timer releases them anyway, so such a regression fails instead of hanging.
+        using var timeout = new Timer(_ => encodes.Release(), null, 10_000, Timeout.Infinite);
         ValueTask dispose = xz.DisposeAsync();
         // Used to wait for blocks 2-4 synchronously, blocking the calling thread.
         bool completedSynchronously = dispose.IsCompleted;
+        encodes.Release();
         await dispose;
         await Assert.That(writeError).IsNotNull();
         await Assert.That(completedSynchronously).IsFalse();
+    }
+
+    /// <summary>Runs the first task at once, and the others only after <see cref="Release"/>.</summary>
+    private sealed class HoldAllButFirstScheduler : TaskScheduler
+    {
+        private readonly List<Task> _held = new();
+        private bool _first = true;
+        private bool _released;
+
+        protected override void QueueTask(Task task)
+        {
+            lock (_held)
+            {
+                if (!_first && !_released)
+                {
+                    _held.Add(task);
+                    return;
+                }
+                _first = false;
+            }
+            ThreadPool.QueueUserWorkItem(_ => TryExecuteTask(task));
+        }
+
+        public void Release()
+        {
+            Task[] held;
+            lock (_held)
+            {
+                _released = true;
+                held = _held.ToArray();
+                _held.Clear();
+            }
+            foreach (var task in held)
+                ThreadPool.QueueUserWorkItem(_ => TryExecuteTask(task));
+        }
+
+        protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
+
+        protected override IEnumerable<Task> GetScheduledTasks()
+        {
+            lock (_held)
+                return _held.ToArray();
+        }
     }
 }
