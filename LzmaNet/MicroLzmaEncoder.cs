@@ -54,7 +54,10 @@ public sealed class MicroLzmaEncoder : IDisposable
     /// <param name="output">Receives the frame; its length is the size limit (for
     /// example the EROFS pcluster size). At least 6 bytes, as in liblzma.</param>
     /// <param name="bytesConsumed">How many bytes of <paramref name="input"/> the frame
-    /// encodes: decoding the frame gives exactly <c>input[..bytesConsumed]</c>.</param>
+    /// encodes: decoding the frame gives exactly <c>input[..bytesConsumed]</c>. It is the
+    /// span the encoder chose, not necessarily the longest that could fit: a shorter
+    /// <paramref name="input"/> can end in a smaller symbol, so encoding
+    /// <c>input[..(bytesConsumed + 1)]</c> may still fit, as with liblzma.</param>
     /// <returns>The frame length: the number of bytes written to <paramref name="output"/>.</returns>
     /// <remarks>
     /// <para>

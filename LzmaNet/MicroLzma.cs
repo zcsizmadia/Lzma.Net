@@ -58,8 +58,9 @@ public static class MicroLzma
     /// <param name="dictionarySize">The dictionary size the frame was encoded with.
     /// A match reaching further back than this is a data error. As in liblzma, values
     /// below 4096 are treated as 4096 and others are rounded up to a multiple of 16.
-    /// When the frame's uncompressed size is not known, the uncompressed size is a
-    /// safe value to pass.</param>
+    /// A MicroLZMA frame does not record its dictionary size, so it must be stored
+    /// elsewhere (EROFS keeps it in the superblock). When it is not known, the
+    /// uncompressed size is a safe value to pass.</param>
     /// <param name="exactSize">
     /// <see langword="true"/> (the default) when <paramref name="output"/>'s length is
     /// the frame's exact uncompressed size: the frame must then decode to exactly that

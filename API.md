@@ -631,7 +631,7 @@ window, so no separate dictionary buffer is allocated.
 |-----------|-------------|
 | `input` | The whole frame: exactly the bytes the encoder produced, no more. |
 | `output` | Receives the decoded data. Its length is the uncompressed size to decode. |
-| `dictionarySize` | The dictionary size the frame was encoded with. A match reaching further back is a data error. As in liblzma, values below 4096 count as 4096 and others are rounded up to a multiple of 16. If it isn't known, the uncompressed size is a safe value. |
+| `dictionarySize` | The dictionary size the frame was encoded with. A match reaching further back is a data error. As in liblzma, values below 4096 count as 4096 and others are rounded up to a multiple of 16. The frame doesn't record it, so store it elsewhere (EROFS keeps it in the superblock). If it isn't known, the uncompressed size is a safe value. |
 | `exactSize` | `true` (default): `output.Length` is the frame's exact uncompressed size, and the frame must decode to exactly that many bytes and end exactly at the end of `input`. `false`: the frame may decode to more; decoding stops once `output` is full and the rest of the frame is not read (liblzma's `uncomp_size_is_exact = false`, the kernel's partial decoding in EROFS). |
 
 **Throws:** `LzmaDataErrorException` if the frame is corrupt or truncated, its
@@ -690,6 +690,11 @@ and returns the frame length:
 - Each call is independent and deterministic: the same input, options and output
   length always give the same frame and `bytesConsumed`, so binary-searching
   input spans against a frame size is well-defined.
+- `bytesConsumed` is the span the encoder chose, not necessarily the longest
+  that could fit. Encoding stops before the first symbol that would not fit, and
+  a shorter input can end in a smaller symbol, so `input[..(bytesConsumed + 1)]`
+  may still fit in the same output. liblzma behaves the same way. To find the
+  longest span, probe neighboring lengths as well.
 - The whole `input` is read into the encoder's window even when only part fits,
   so pass no more than you want considered.
 
