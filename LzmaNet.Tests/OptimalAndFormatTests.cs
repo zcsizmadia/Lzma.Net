@@ -318,13 +318,14 @@ public class OptimalAndFormatTests
     {
         // Writing past the buffered-input ceiling used to surface as the
         // underlying buffer's "Stream was too long", which named neither the
-        // format's constraint nor a way around it.
+        // format's constraint nor a way around it. The limit is fixed, not configured,
+        // so it is a plain LzmaException (LzmaMemoryLimitException means MaxOutputSize).
         await Assert.That(() => LzmaAloneCompressStream.EnsureWithinInputLimit(
                 LzmaAloneCompressStream.MaxInputSize - 8, 9))
-            .ThrowsExactly<LzmaMemoryLimitException>();
+            .ThrowsExactly<LzmaException>();
 
         await Assert.That(() => LzmaAloneCompressStream.EnsureWithinInputLimit(0, 1L << 40))
-            .ThrowsExactly<LzmaMemoryLimitException>();
+            .ThrowsExactly<LzmaException>();
     }
 
     [Test]

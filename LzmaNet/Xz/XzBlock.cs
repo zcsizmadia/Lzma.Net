@@ -16,6 +16,9 @@ namespace LzmaNet.Xz;
 /// </summary>
 internal static class XzBlock
 {
+    // A valid block that cannot be buffered whole is not a data error.
+    private const string BlockTooLarge = "XZ block is too large for this decoder.";
+
     internal readonly record struct BlockBufferResult(
         bool HasBlock, byte[]? Buffer, int Length, long UnpaddedSize, long UncompressedSize);
 
@@ -47,11 +50,14 @@ internal static class XzBlock
     /// <paramref name="maxOutputSize"/> caps the block's claimed uncompressed size;
     /// exceeding it throws <see cref="LzmaMemoryLimitException"/> BEFORE any large
     /// allocation happens (decompression-bomb protection).
+    /// <paramref name="expectedUncompressedSize"/> is a size known from elsewhere (an index
+    /// record), or -1. It bounds a block whose header has no size as that size would; a
+    /// header size that differs from it is a data error.
     /// </summary>
     internal static bool ReadBlockToBuffer(Stream stream, int checkType,
         out byte[]? outputBuffer, out int outputLength,
         out long unpaddedSize, out long uncompressedSize,
-        long maxOutputSize = long.MaxValue)
+        long maxOutputSize = long.MaxValue, long expectedUncompressedSize = -1)
     {
         outputBuffer = null;
         outputLength = 0;
@@ -62,7 +68,7 @@ internal static class XzBlock
         if (header == null)
             return false; // Index indicator
         ReadBlockBodyToBuffer(stream, header, checkType, out outputBuffer, out outputLength,
-            out unpaddedSize, out uncompressedSize, maxOutputSize);
+            out unpaddedSize, out uncompressedSize, maxOutputSize, expectedUncompressedSize);
         return true;
     }
 
@@ -85,9 +91,10 @@ internal static class XzBlock
 
     /// <summary>
     /// The header fields that decide how a block is decoded. Sizes are -1 when absent.
+    /// <c>Filters</c> are the BCJ/Delta filters (ID, properties) in header order, LZMA2 excluded.
     /// </summary>
     internal readonly record struct BlockHeaderInfo(
-        long CompressedSize, long UncompressedSize, int DictSize, bool HasFilters);
+        long CompressedSize, long UncompressedSize, int DictSize, (ulong Id, byte[] Props)[] Filters);
 
     /// <summary>
     /// Validates a block header (CRC32, flags, filter chain, padding) and returns its fields.
@@ -108,6 +115,7 @@ internal static class XzBlock
         if (comp == 0)
             throw new LzmaDataErrorException("XZ block compressed size is zero.");
         int numFilters = (flags & 0x03) + 1;
+        var filters = new (ulong Id, byte[] Props)[numFilters - 1];
         ulong id = 0;
         byte[] props = [];
         for (int f = 0; f < numFilters; f++)
@@ -120,6 +128,8 @@ internal static class XzBlock
             pos += (int)size;
             if (!FilterFactory.IsSupported(id))
                 throw new LzmaException($"Unsupported XZ filter: 0x{id:X}.");
+            if (f < filters.Length)
+                filters[f] = (id, props);
         }
         if (id != XzConstants.FilterIdLzma2)
             throw new LzmaException("Last filter in XZ block must be LZMA2.");
@@ -127,7 +137,7 @@ internal static class XzBlock
             throw new LzmaDataErrorException("Invalid LZMA2 filter properties size.");
         foreach (byte b in data[pos..])
             if (b != 0) throw new LzmaDataErrorException("Non-zero padding in XZ block header.");
-        return new BlockHeaderInfo(comp, uncomp, Lzma2Encoder.DecodeDictSize(props[0]), numFilters > 1);
+        return new BlockHeaderInfo(comp, uncomp, Lzma2Encoder.DecodeDictSize(props[0]), filters);
     }
 
     private static long ToVli(ulong value) => value <= long.MaxValue / 4
@@ -136,11 +146,12 @@ internal static class XzBlock
 
     /// <summary>
     /// Decodes the rest of a block whose header was already read into <paramref name="headerBuf"/>.
+    /// See <see cref="ReadBlockToBuffer"/> for <paramref name="expectedUncompressedSize"/>.
     /// </summary>
     internal static void ReadBlockBodyToBuffer(Stream stream, byte[] headerBuf, int checkType,
         out byte[]? outputBuffer, out int outputLength,
         out long unpaddedSize, out long uncompressedSize,
-        long maxOutputSize)
+        long maxOutputSize, long expectedUncompressedSize = -1)
     {
         outputBuffer = null;
         outputLength = 0;
@@ -167,18 +178,26 @@ internal static class XzBlock
             if ((blockFlags & 0x3C) != 0)
                 throw new LzmaDataErrorException("Reserved bits set in XZ block flags.");
 
-            long compressedSizeField = 0;
-            long uncompSizeField = 0;
-
-            if (hasCompressedSize)
-                compressedSizeField = ToSupportedSize(
-                    ReadMultibyteInt(headerBuf.AsSpan(0, headerDataLen), ref pos),
-                    "XZ block compressed size");
-
-            if (hasUncompressedSize)
-                uncompSizeField = ToSupportedSize(
-                    ReadMultibyteInt(headerBuf.AsSpan(0, headerDataLen), ref pos),
-                    "XZ block uncompressed size");
+            ulong compressedValue = hasCompressedSize
+                ? ReadMultibyteInt(headerBuf.AsSpan(0, headerDataLen), ref pos) : 0;
+            ulong uncompressedValue = hasUncompressedSize
+                ? ReadMultibyteInt(headerBuf.AsSpan(0, headerDataLen), ref pos) : 0;
+            if (expectedUncompressedSize >= 0)
+            {
+                // A header that disagrees is corrupt, whatever its size; otherwise the
+                // caller's size bounds an unsized block as a header size would.
+                if (hasUncompressedSize && uncompressedValue != (ulong)expectedUncompressedSize)
+                    throw new LzmaDataErrorException(
+                        $"XZ block size ({uncompressedValue}) does not match the index record ({expectedUncompressedSize}).");
+                hasUncompressedSize = true;
+                uncompressedValue = (ulong)expectedUncompressedSize;
+            }
+            // The configured limit before this decoder's own, as on the streamed paths.
+            if (uncompressedValue > (ulong)maxOutputSize)
+                throw new LzmaMemoryLimitException(
+                    $"XZ block claims {uncompressedValue:N0} uncompressed bytes, exceeding the configured limit.");
+            long compressedSizeField = ToSupportedSize(compressedValue, "XZ block compressed size");
+            long uncompSizeField = ToSupportedSize(uncompressedValue, "XZ block uncompressed size");
 
             // Read all filters
             var filterInfos = new (ulong id, byte[] props)[numFilters];
@@ -268,7 +287,10 @@ internal static class XzBlock
             try
             {
                 // Decode LZMA2
-                long decodedSize = GetLzma2UncompressedSize(compressedData.Span);
+                // Stop past the declared size (a data error) or, without one, past the
+                // configured limit: both come before this decoder's own bound.
+                long decodedSize = GetLzma2UncompressedSize(compressedData.Span,
+                    hasUncompressedSize ? uncompSizeField : maxOutputSize);
                 if (hasUncompressedSize && decodedSize != uncompSizeField)
                     throw new LzmaDataErrorException("XZ block uncompressed size mismatch.");
                 if (decodedSize > maxOutputSize)
@@ -354,7 +376,7 @@ internal static class XzBlock
             if (info.CompressedSize >= 0)
             {
                 if (declared > int.MaxValue - 64)
-                    throw new LzmaDataErrorException("XZ block is too large for this decoder.");
+                    throw new LzmaException(BlockTooLarge);
                 compressed = info.CompressedSize;
                 if (async)
                     await CopyExactAsync(stream, raw, (int)compressed, cancellationToken).ConfigureAwait(false);
@@ -414,8 +436,8 @@ internal static class XzBlock
     private static byte[] DecodeLzma2(ReadOnlyMemory<byte> compressedData, int dictSize,
         long uncompressedSize, out int written)
     {
-        if (uncompressedSize < 0 || uncompressedSize > int.MaxValue)
-            throw new LzmaDataErrorException("XZ block is too large for this decoder.");
+        if (uncompressedSize < 0 || uncompressedSize > Portable.ArrayMaxLength)
+            throw new LzmaException(BlockTooLarge);
 
         int size = (int)uncompressedSize;
         byte[] buf = ArrayPool<byte>.Shared.Rent(Math.Max(size, 1));
@@ -449,28 +471,33 @@ internal static class XzBlock
         long decodedSize;
         ReadOnlyMemory<byte> compressedData;
         MemoryStream? compMs = null;
+        // Stop past the expected size (a data error) or, without one, past the configured
+        // limit: both come before this decoder's own bound in AddUncompressedSize.
+        long stopAbove = expectedUncompSize >= 0 ? expectedUncompSize : maxOutputSize;
         if (stream is MemoryStream source && source.TryGetBuffer(out ArraySegment<byte> segment))
         {
             // A raw block already buffered in memory: find the end marker in place
             // instead of copying the LZMA2 data a second time.
             int start = segment.Offset + (int)source.Position;
             int available = (int)(source.Length - source.Position);
-            decodedSize = ScanLzma2(segment.Array!.AsSpan(start, available), long.MaxValue, out int end);
-            compressedData = segment.Array.AsMemory(start, end);
-            source.Position += end;
+            decodedSize = ScanLzma2(segment.Array!.AsSpan(start, available), stopAbove, out int end);
+            if (end < 0)
+                decodedSize = -1;
+            compressedData = segment.Array.AsMemory(start, Math.Max(end, 0));
+            source.Position += Math.Max(end, 0);
         }
         else
         {
             compMs = new MemoryStream();
-            decodedSize = CopyLzma2Stream(stream, compMs);
+            decodedSize = CopyLzma2Stream(stream, compMs, stopAbove, boundCopy: false);
             compressedData = compMs.GetBuffer().AsMemory(0, checked((int)compMs.Length));
         }
         using var ownedCopy = compMs;
         if (expectedUncompSize >= 0 && decodedSize != expectedUncompSize)
             throw new LzmaDataErrorException("XZ block uncompressed size mismatch.");
-        if (decodedSize > maxOutputSize)
+        if (decodedSize < 0) // stopped above maxOutputSize
             throw new LzmaMemoryLimitException(
-                $"XZ block claims {decodedSize:N0} uncompressed bytes, exceeding the configured limit.");
+                $"XZ block decodes to more than {maxOutputSize:N0} bytes, exceeding the configured limit.");
 
         int compressedSize = compressedData.Length;
         byte[] decompBuf = DecodeLzma2(compressedData, dictSize, decodedSize, out int decompressed);
@@ -805,7 +832,9 @@ internal static class XzBlock
         }
     }
 
-    private static long CopyLzma2Stream(Stream input, Stream output, long stopAbove = long.MaxValue)
+    // Returns -1 once the output passes stopAbove, or with boundCopy the copied bytes do
+    // (that bounds buffering); a valid block may hold more bytes than it decodes to.
+    private static long CopyLzma2Stream(Stream input, Stream output, long stopAbove = long.MaxValue, bool boundCopy = true)
     {
         long uncompressedSize = 0;
         long copied = 0; // LZMA2 bytes copied: bounds memory even when chunks claim tiny outputs
@@ -827,7 +856,7 @@ internal static class XzBlock
                 uncompressedSize = AddUncompressedSize(uncompressedSize, dataSize);
                 CopyExact(input, output, dataSize);
                 copied += 3 + dataSize;
-                if (uncompressedSize > stopAbove || copied > stopAbove)
+                if (uncompressedSize > stopAbove || (boundCopy && copied > stopAbove))
                     return -1;
                 continue;
             }
@@ -846,7 +875,7 @@ internal static class XzBlock
                 output.WriteByte((byte)ReadRequiredByte(input, "Truncated LZMA2 properties."));
             CopyExact(input, output, compressedSize);
             copied += 6 + compressedSize;
-            if (uncompressedSize > stopAbove || copied > stopAbove)
+            if (uncompressedSize > stopAbove || (boundCopy && copied > stopAbove))
                 return -1; // stopped at a chunk boundary; the caller streams the rest
         }
     }
@@ -973,8 +1002,8 @@ internal static class XzBlock
 
     private static long AddUncompressedSize(long total, int chunkSize)
     {
-        if (total > int.MaxValue - chunkSize)
-            throw new LzmaDataErrorException("XZ block is too large for this decoder.");
+        if (total > Portable.ArrayMaxLength - chunkSize)
+            throw new LzmaException(BlockTooLarge);
         return total + chunkSize;
     }
 
@@ -992,8 +1021,21 @@ internal static class XzBlock
         return value;
     }
 
+    /// <summary>
+    /// Rejects a block whose buffered copy would outgrow its <see cref="MemoryStream"/>:
+    /// past Array.MaxLength that throws "Stream was too long", an IOException that
+    /// reads as a storage failure. The margin covers the LZMA2 chunk header or end
+    /// marker written between copies.
+    /// </summary>
+    private static void EnsureBufferable(Stream buffer, int count)
+    {
+        if (buffer.Length + count > Portable.ArrayMaxLength - 8)
+            throw new LzmaException(BlockTooLarge);
+    }
+
     private static void CopyExact(Stream input, Stream output, int count)
     {
+        EnsureBufferable(output, count);
         byte[] buffer = ArrayPool<byte>.Shared.Rent(Math.Min(count, 65536));
         try
         {
@@ -1049,6 +1091,7 @@ internal static class XzBlock
         if (count == 0)
             return;
 
+        EnsureBufferable(output, count);
         byte[] buffer = ArrayPool<byte>.Shared.Rent(Math.Min(count, 65536));
         try
         {
@@ -1072,8 +1115,8 @@ internal static class XzBlock
 
     private static long ToSupportedSize(ulong value, string fieldName)
     {
-        if (value > int.MaxValue)
-            throw new LzmaDataErrorException($"{fieldName} exceeds the supported block size.");
+        if (value > (ulong)Portable.ArrayMaxLength)
+            throw new LzmaException($"{fieldName} exceeds the supported block size.");
         return (long)value;
     }
 
