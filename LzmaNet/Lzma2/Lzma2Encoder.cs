@@ -195,7 +195,10 @@ internal sealed class Lzma2Encoder : IDisposable
     }
 
     /// <summary>
-    /// Decodes a dictionary size byte from XZ block headers.
+    /// Decodes a dictionary size byte from XZ block headers. Sizes of 2 GiB and
+    /// more (valid up to 4 GiB - 1) are returned as <see cref="int.MaxValue"/>:
+    /// decode windows are capped by the output and Array.MaxLength anyway, so the
+    /// excess is never used.
     /// </summary>
     internal static int DecodeDictSize(byte encoded)
     {
@@ -206,9 +209,7 @@ internal sealed class Lzma2Encoder : IDisposable
         long value = (encoded & 1) == 0
             ? 1L << logBase
             : (1L << logBase) + (1L << (logBase - 1));
-        if (value > int.MaxValue)
-            throw new LzmaDataErrorException("LZMA2 dictionary size is too large for this decoder.");
-        return (int)value;
+        return (int)Math.Min(value, int.MaxValue);
     }
 
     public void Dispose()

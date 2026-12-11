@@ -94,6 +94,7 @@ single-block streams decode serially.
 |-----------|-----------|
 | `LzmaFormatException` | Data is not in valid XZ format. |
 | `LzmaDataErrorException` | Compressed data is corrupt or integrity check failed. |
+| `LzmaException` | The decompressed data does not fit in one array (about 2 GiB), or a block's dictionary is too large to stream (see [Large Blocks](#large-blocks)). |
 
 **Example:**
 
@@ -127,6 +128,7 @@ Asynchronously decompresses XZ data and returns the result as a new byte array.
 |-----------|-----------|
 | `LzmaFormatException` | Data is not in valid XZ format. |
 | `LzmaDataErrorException` | Compressed data is corrupt or integrity check failed. |
+| `LzmaException` | The decompressed data does not fit in one array (about 2 GiB), or a block's dictionary is too large to stream (see [Large Blocks](#large-blocks)). |
 
 ---
 
@@ -151,6 +153,7 @@ Decompresses XZ data into a caller-provided buffer.
 |-----------|-----------|
 | `LzmaFormatException` | Data is not in valid XZ format. |
 | `LzmaDataErrorException` | Compressed data is corrupt. |
+| `LzmaException` | The decompressed data does not fit in one array (about 2 GiB), or a block's dictionary is too large to stream (see [Large Blocks](#large-blocks)). |
 | `ArgumentException` | `output` is too small for the decompressed data. |
 
 ---
@@ -296,6 +299,15 @@ peak memory use grows with the thread count and block size.
 | `ArgumentNullException` | `stream` is `null`. |
 | `ArgumentOutOfRangeException` | `threads` is negative. |
 
+**Read exceptions** (`Read`, `ReadAsync`, `CopyTo`):
+
+| Exception | Condition |
+|-----------|-----------|
+| `LzmaFormatException` | The data is not in XZ format. |
+| `LzmaDataErrorException` | The data is corrupt or truncated, or an integrity check failed. |
+| `LzmaMemoryLimitException` | The output would exceed `MaxOutputSize`. Only that configured limit throws it. |
+| `LzmaException` | Valid input this implementation cannot handle: a block whose dictionary is too large to stream (see [Large Blocks](#large-blocks)), or an unsupported filter. Raising `MaxOutputSize` does not help. |
+
 **Example:**
 
 ```csharp
@@ -329,7 +341,9 @@ blocks are read with async I/O; decoding runs on worker threads).
 
 ### Large Blocks
 
-Blocks that decode to at most 256 MiB are decoded whole, so their integrity check is verified before any of their data is returned. Larger blocks without BCJ/Delta filters are decoded a chunk at a time through a window of about twice the dictionary size, so memory stays bounded however large the block is. This is the case for single-threaded `xz` output (`xz -T1`, older xz versions), which stores a whole file in one block. Like `xz -d`, such a block's data is returned as it is decoded, and corruption is reported by an `LzmaDataErrorException` at the end of the block, after earlier data was returned. Filtered blocks larger than 2 GiB are not supported.
+Blocks that decode to at most 256 MiB are decoded whole, so their integrity check is verified before any of their data is returned. Larger blocks, with or without BCJ/Delta filters, are decoded a chunk at a time through a window of about twice the dictionary size, so memory stays bounded however large the block is. This is the case for single-threaded `xz` output (`xz -T1`, older xz versions), which stores a whole file in one block. Like `xz -d`, such a block's data is returned as it is decoded, and corruption is reported by an `LzmaDataErrorException` at the end of the block, after earlier data was returned.
+
+The streaming window keeps a full dictionary of history, and it is one array. A block larger than about 2 GiB whose header declares a dictionary of 2 GiB or more (the format allows up to 4 GiB − 1) therefore cannot be decoded. It fails with `LzmaException`. If its uncompressed size is known (from the block header, or for `XzSeekableStream` from the index), it fails before any output. If not, it fails when decoding reaches about 2 GiB, after that data was returned.
 
 ### Stream Properties
 
@@ -490,6 +504,7 @@ Validates all option values. Throws `ArgumentOutOfRangeException` if any are inv
 - `BlockSize` (if set) must be ≥ 4096
 - `Filter` must be a defined `XzFilterType` value
 - `DeltaDistance` must be 1–256 when `Filter` is `Delta`
+- `CheckType` must be a defined `XzCheckType` value
 
 ---
 
@@ -506,6 +521,15 @@ most recent block is cached). Random-access granularity is the XZ block size, so
 files produced with a small `XzCompressOptions.BlockSize` seek most efficiently.
 Concatenated streams (with padding) are supported. Not thread-safe.
 
+A block is cached whole when both its decoded and its compressed size are at most
+`Array.MaxLength` (2,147,483,591 bytes); its integrity check is verified before any
+of its data is returned. A larger block is decoded forward through a window of about
+twice the dictionary size instead, so memory stays bounded. Its data is returned
+before its check is verified, and corruption is reported by an `LzmaDataErrorException`
+at the end of the block. A seek back within the data the window still holds (at least
+one dictionary; for a BCJ/Delta-filtered block, the current chunk of up to 2 MiB) is
+served from it; a seek further back decodes the block again from its start.
+
 ### Constructor
 
 ```csharp
@@ -520,6 +544,14 @@ public XzSeekableStream(Stream stream, XzDecompressOptions? options = null, bool
 
 **Exceptions:** `ArgumentNullException`, `ArgumentException` (not readable/seekable),
 `LzmaFormatException`, `LzmaDataErrorException` (corrupt index/footer).
+
+**Read exceptions:**
+
+| Exception | Condition |
+|-----------|-----------|
+| `LzmaDataErrorException` | A block is corrupt or does not match the index. |
+| `LzmaMemoryLimitException` | A block would exceed `MaxOutputSize`. Only that configured limit throws it. |
+| `LzmaException` | Valid input this implementation cannot handle: a streamed block whose dictionary is too large for its window (see [Large Blocks](#large-blocks)), or an unsupported filter. Raising `MaxOutputSize` does not help. |
 
 ### Members
 
@@ -552,8 +584,28 @@ Configuration for XZ decompression.
 | `Threads` | `int` | `1` | `0` = all CPUs, `1` = single-threaded, `N` = up to N threads. Parallelism applies per XZ block. |
 | `MaxOutputSize` | `long` | `long.MaxValue` | Maximum total decompressed bytes before `LzmaMemoryLimitException` is thrown. Enforced **before** any allocation — protects against decompression bombs. For `XzSeekableStream`, applies per block. |
 | `Progress` | `IProgress<long>?` | `null` | Reports cumulative decompressed bytes, once per decoded block. |
+| `BufferPool` | `ArrayPool<byte>` | `ArrayPool<byte>.Shared` | Pool that block buffers are rented from and returned to. `null` is rejected by `Validate`. See below. |
 
-Used by `XzCompressor.Decompress(data, options)`, `new XzDecompressStream(stream, options, leaveOpen)`, and `XzSeekableStream`.
+Used by `XzCompressor.Decompress(data, options)`, `new XzDecompressStream(stream, options, leaveOpen)`, `XzSeekableStream` and `LzmaAloneDecompressStream`.
+
+### BufferPool
+
+A block decoded whole is held in one buffer of its uncompressed size, up to `Threads + 1` of them at a time. A block decoded a chunk at a time (see [Large Blocks](#large-blocks)) uses a window that is not pooled.
+
+- **`ArrayPool<byte>.Shared` (default)** reuses these buffers across streams, which suits a server that decodes many files. Its large arrays stay resident after the streams are disposed, until later gen-2 collections trim them (arrays idle for about a minute; sooner under memory pressure).
+- **A pool of your own** keeps nothing once you drop it. Use one per decode, or one per batch, when a long-lived application should not keep the memory:
+
+```csharp
+var pool = ArrayPool<byte>.Create(maxArrayLength: 64 << 20, maxArraysPerBucket: threads + 1);
+using (var xz = new XzDecompressStream(input,
+           new XzDecompressOptions { Threads = threads, BufferPool = pool }))
+    xz.CopyTo(output);
+// pool and its arrays are collected once unreferenced
+```
+
+`ArrayPool<byte>.Create()` without arguments pools arrays up to 1 MiB only, so larger buffers would be allocated and dropped for every block. Without reuse across streams, every decode allocates its own buffers: decoding many files this way allocates far more than with the shared pool.
+
+The pool is used from several threads at once when `Threads` is above 1. Every array rented from it is returned to it exactly once: when the data has been read, when a read fails, or on Dispose. `XzSeekableStream` keeps the last block it decoded whole until Dispose.
 
 ---
 
@@ -588,6 +640,15 @@ using var dec = new LzmaAloneDecompressStream(input,
 using var output = File.Create("archive.bin");
 dec.CopyTo(output);
 ```
+
+**`LzmaAloneDecompressStream` read exceptions:**
+
+| Exception | Condition |
+|-----------|-----------|
+| `LzmaFormatException` | The properties byte is invalid. |
+| `LzmaDataErrorException` | The data is corrupt or truncated. |
+| `LzmaMemoryLimitException` | The output would exceed `MaxOutputSize`. Only that configured limit throws it. |
+| `LzmaException` | Valid input this implementation cannot handle: a compressed payload or an output that does not fit in one array (about 2 GiB). Raising `MaxOutputSize` does not help. |
 
 ---
 
@@ -794,7 +855,7 @@ All exceptions inherit from `LzmaException`, which inherits from `System.Excepti
 public class LzmaException : Exception
 ```
 
-Base exception for all LZMA/XZ errors.
+Base exception for all LZMA/XZ errors. Thrown as itself for valid input this implementation cannot handle: a block whose dictionary is too large to stream; a `.lzma` payload or output, `.lzma` compression input past `LzmaAloneCompressStream.MaxInputSize`, or an `XzCompressor.Decompress` result that does not fit in one array; or an unsupported filter. Raising `MaxOutputSize` does not help there.
 
 ### LzmaDataErrorException
 
@@ -810,7 +871,7 @@ Thrown when compressed data is corrupt or an integrity check fails.
 public class LzmaFormatException : LzmaException
 ```
 
-Thrown when data is not in a recognized XZ/LZMA format (e.g., bad magic bytes, unsupported filter).
+Thrown when data is not in a recognized XZ/LZMA format (e.g., bad magic bytes).
 
 ### LzmaMemoryLimitException
 
@@ -821,3 +882,7 @@ public class LzmaMemoryLimitException : LzmaException
 Thrown when decompression would exceed `XzDecompressOptions.MaxOutputSize`.
 Typically indicates a decompression bomb or a corrupt size field; the limit is
 checked before output buffers are allocated.
+
+It is thrown only for that configured limit. A fixed limit throws an `LzmaException`: a size this
+implementation cannot buffer, or input past `LzmaAloneCompressStream.MaxInputSize`. So a caller can
+raise `MaxOutputSize` and retry without looping on a limit that cannot move.

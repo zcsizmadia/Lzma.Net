@@ -62,7 +62,7 @@ LzmaNet.Benchmark/                # Benchmark (not in solution, net11.0 only)
 ### Zero-Copy Design
 This is a core design principle. Always prefer:
 - `Span<T>` / `ReadOnlySpan<T>` for buffer parameters
-- `ArrayPool<byte>.Shared` for temporary buffers (always return in `finally`)
+- `ArrayPool<byte>.Shared` for temporary buffers (always return in `finally`). Decode buffers (block outputs, copies of compressed blocks, the `.lzma` output) are the exception: they come from the stream's `XzDecompressOptions.BufferPool` (Shared by default) and go back to that pool, never to Shared directly. Shared trims arrays idle for about a minute on later gen-2 collections (sooner under memory pressure), so its large arrays stay resident in between; the option lets an application use a pool it can drop
 - `stackalloc` for small fixed-size buffers
 - Avoid `byte[]` allocations in hot paths
 
@@ -213,7 +213,7 @@ XzCompressor / XzCompressStream / XzDecompressStream   (public API)
 1. **TUnit assertions are async** — always `await Assert.That(...)`, not `Assert.Equal(...)`
 2. **Byte array equality** — use `a.SequenceEqual(b)).IsTrue()`, not `.IsEqualTo()` (reference equality) or `.IsEquivalentTo()` (O(n²) set comparison)
 3. **Multi-TFM builds** — errors may appear in one TFM but not others; always check all three
-4. **ArrayPool returns** — every `Rent()` must have a matching `Return()` in a `finally` block
+4. **ArrayPool returns** — every `Rent()` must have a matching `Return()` in a `finally` block, to the pool it came from
 5. **OutputWindow.TotalPos is `long`** — supports >2GB single blocks; callers must cast appropriately
 6. **XZ spec compliance** — the decoder handles concatenated streams, validates backward size, and cross-validates index records against decoded blocks
 7. **ReadOnlySpan in async** — cannot use `ReadOnlySpan<byte>` across `await` boundaries; use `ReadOnlyMemory<byte>` or `byte[]` instead

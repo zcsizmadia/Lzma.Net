@@ -5,6 +5,15 @@ namespace LzmaNet;
 /// <summary>
 /// Represents errors that occur during LZMA/XZ compression or decompression.
 /// </summary>
+/// <remarks>
+/// Thrown as itself for valid input this implementation cannot handle: a block whose
+/// dictionary is too large for the streaming window; a .lzma payload, output or
+/// compression input (<see cref="LzmaAloneCompressStream.MaxInputSize"/>), or an
+/// <see cref="XzCompressor.Decompress(ReadOnlySpan{byte})"/> result, that does not fit
+/// in one array; or an unsupported filter.
+/// Raising <see cref="XzDecompressOptions.MaxOutputSize"/> does not help there.
+/// Exceeding that configured limit throws <see cref="LzmaMemoryLimitException"/> instead.
+/// </remarks>
 public class LzmaException : Exception
 {
     /// <summary>
@@ -49,6 +58,12 @@ public class LzmaDataErrorException : LzmaException
 /// output size limit (see <see cref="XzDecompressOptions.MaxOutputSize"/>).
 /// This typically indicates a decompression bomb or a corrupt size field.
 /// </summary>
+/// <remarks>
+/// Thrown only for that configured limit, never for a fixed one such as a size this
+/// implementation cannot buffer (that is <see cref="LzmaException"/>), so a caller can
+/// raise <see cref="XzDecompressOptions.MaxOutputSize"/> and retry without looping on a
+/// limit that cannot move.
+/// </remarks>
 public class LzmaMemoryLimitException : LzmaException
 {
     /// <summary>

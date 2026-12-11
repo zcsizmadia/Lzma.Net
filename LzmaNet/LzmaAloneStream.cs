@@ -89,14 +89,15 @@ public sealed class LzmaAloneCompressStream : Stream
     /// </summary>
     internal static void EnsureWithinInputLimit(long buffered, long incoming)
     {
+        // A fixed limit, not a configured one: LzmaException, not LzmaMemoryLimitException.
         if (buffered + incoming > MaxInputSize)
-            throw new LzmaMemoryLimitException(
+            throw new LzmaException(
                 $"The .lzma format buffers the whole input before encoding, so it is limited to " +
                 $"{MaxInputSize:N0} bytes. Use the XZ format for larger inputs.");
     }
 
     /// <inheritdoc/>
-    /// <exception cref="LzmaMemoryLimitException">The total input would exceed
+    /// <exception cref="LzmaException">The total input would exceed
     /// <see cref="MaxInputSize"/>.</exception>
 #if !NETSTANDARD2_0
     public override void Write(ReadOnlySpan<byte> buffer)
@@ -184,6 +185,7 @@ public sealed class LzmaAloneDecompressStream : Stream
     private readonly bool _leaveOpen;
     private readonly long _maxOutputSize;
     private readonly IProgress<long>? _progress;
+    private readonly ArrayPool<byte> _pool; // XzDecompressOptions.BufferPool
     private byte[]? _outputBuffer;
     private int _outputLength;
     private int _outputPos;
@@ -206,6 +208,7 @@ public sealed class LzmaAloneDecompressStream : Stream
         opts.Validate();
         _maxOutputSize = opts.MaxOutputSize;
         _progress = opts.Progress;
+        _pool = opts.BufferPool;
         _leaveOpen = leaveOpen;
     }
 
@@ -247,6 +250,8 @@ public sealed class LzmaAloneDecompressStream : Stream
             _outputBuffer.AsSpan(_outputPos, toCopy).CopyTo(buffer);
             _outputPos += toCopy;
         }
+        if (_outputPos == _outputLength)
+            ReturnOutputBuffer(); // all handed out
         return toCopy;
     }
 
@@ -270,6 +275,7 @@ public sealed class LzmaAloneDecompressStream : Stream
         catch (Exception ex)
         {
             _failure = ExceptionDispatchInfo.Capture(ex);
+            ReturnOutputBuffer();
             throw;
         }
     }
@@ -286,15 +292,21 @@ public sealed class LzmaAloneDecompressStream : Stream
         ulong declaredSize = BinaryPrimitives.ReadUInt64LittleEndian(header.Slice(5, 8));
         bool sizeKnown = declaredSize != ulong.MaxValue;
 
-        if (sizeKnown && declaredSize > (ulong)Math.Min(_maxOutputSize, int.MaxValue - LzmaConstants.kMatchMaxLen))
+        if (sizeKnown && declaredSize > (ulong)_maxOutputSize)
             throw new LzmaMemoryLimitException(
-                $".lzma header claims {declaredSize:N0} uncompressed bytes, exceeding the configured or supported limit.");
+                $".lzma header claims {declaredSize:N0} uncompressed bytes, exceeding the configured limit.");
+        if (sizeKnown && declaredSize > (ulong)MaxOutputCapacity)
+            throw new LzmaException(
+                $".lzma header claims {declaredSize:N0} uncompressed bytes, more than one array can hold.");
 
         // The range decoder needs the whole compressed payload in memory.
         // Presize when the length is known: without it a multi-MB payload is
         // repeatedly doubled and re-copied through the large object heap.
+        const string tooLarge = ".lzma payload is too large for this decoder.";
+        if (_baseStream.CanSeek && _baseStream.Length - _baseStream.Position > Portable.ArrayMaxLength)
+            throw new LzmaException(tooLarge);
         using var compressed = new MemoryStream(RemainingLengthHint(_baseStream));
-        _baseStream.CopyTo(compressed);
+        _baseStream.CopyToMemory(compressed, tooLarge);
         var input = compressed.GetBuffer().AsSpan(0, (int)compressed.Length);
 
         var decoder = new LzmaDecoder(lc, lp, pb);
@@ -304,7 +316,7 @@ public sealed class LzmaAloneDecompressStream : Stream
         if (sizeKnown)
         {
             int size = (int)declaredSize;
-            _outputBuffer = ArrayPool<byte>.Shared.Rent(Math.Max(size, 1));
+            _outputBuffer = _pool.Rent(Math.Max(size, 1));
             int outPos = 0;
             decoder.DecodeChunk(ref rc, _outputBuffer.AsSpan(0, size), ref outPos, 0, size);
             _outputLength = outPos;
@@ -314,22 +326,34 @@ public sealed class LzmaAloneDecompressStream : Stream
             // Unknown size: decode in steps until the end marker, growing the
             // buffer (the whole output is the dictionary window, so it must
             // stay contiguous).
-            const int Step = 1 << 20;
-            byte[] buf = ArrayPool<byte>.Shared.Rent(Step + LzmaConstants.kMatchMaxLen);
+            byte[] buf = _pool.Rent(Step + LzmaConstants.kMatchMaxLen);
             int outPos = 0;
             while (true)
             {
-                if (outPos + Step + LzmaConstants.kMatchMaxLen > buf.Length)
+                int capacity;
+                try
                 {
-                    long needed = (long)outPos + Step + LzmaConstants.kMatchMaxLen;
-                    if (outPos >= _maxOutputSize || needed > MaxOutputCapacity)
+                    capacity = CapacityForNextStep(outPos, buf.Length, _maxOutputSize);
+                }
+                catch
+                {
+                    _pool.Return(buf);
+                    throw;
+                }
+                if (capacity > buf.Length)
+                {
+                    byte[] bigger;
+                    try
                     {
-                        ArrayPool<byte>.Shared.Return(buf);
-                        throw new LzmaMemoryLimitException();
+                        bigger = _pool.Rent(capacity);
                     }
-                    byte[] bigger = ArrayPool<byte>.Shared.Rent(NextOutputCapacity(buf.Length, needed));
+                    catch
+                    {
+                        _pool.Return(buf);
+                        throw;
+                    }
                     buf.AsSpan(0, outPos).CopyTo(bigger);
-                    ArrayPool<byte>.Shared.Return(buf);
+                    _pool.Return(buf);
                     buf = bigger;
                 }
 
@@ -347,7 +371,7 @@ public sealed class LzmaAloneDecompressStream : Stream
                 }
                 catch
                 {
-                    ArrayPool<byte>.Shared.Return(buf);
+                    _pool.Return(buf);
                     throw;
                 }
 
@@ -355,7 +379,7 @@ public sealed class LzmaAloneDecompressStream : Stream
                     break;
                 if (outPos > _maxOutputSize)
                 {
-                    ArrayPool<byte>.Shared.Return(buf);
+                    _pool.Return(buf);
                     throw new LzmaMemoryLimitException();
                 }
             }
@@ -401,11 +425,33 @@ public sealed class LzmaAloneDecompressStream : Stream
     internal static int NextOutputCapacity(int currentLength, long needed)
         => (int)Math.Min(Math.Max((long)currentLength * 2, needed), MaxOutputCapacity);
 
+    /// <summary>Output decoded per step when the size is unknown.</summary>
+    private const int Step = 1 << 20;
+
+    /// <summary>
+    /// Capacity the unknown-size output buffer needs before decoding the step at
+    /// <paramref name="outPos"/>: <paramref name="capacity"/> when it already has room.
+    /// </summary>
+    /// <exception cref="LzmaMemoryLimitException">The output reached <paramref name="maxOutputSize"/>.</exception>
+    /// <exception cref="LzmaException">The output does not fit in one array.</exception>
+    internal static int CapacityForNextStep(int outPos, int capacity, long maxOutputSize)
+    {
+        // long: near 2 GiB the int sum wrapped negative, skipping this check.
+        long needed = (long)outPos + Step + LzmaConstants.kMatchMaxLen;
+        if (needed <= capacity)
+            return capacity;
+        if (outPos >= maxOutputSize)
+            throw new LzmaMemoryLimitException();
+        if (needed > MaxOutputCapacity)
+            throw new LzmaException(".lzma output is too large for this decoder: it must fit in one array.");
+        return NextOutputCapacity(capacity, needed);
+    }
+
     private void ReturnOutputBuffer()
     {
         if (_outputBuffer != null)
         {
-            ArrayPool<byte>.Shared.Return(_outputBuffer);
+            _pool.Return(_outputBuffer);
             _outputBuffer = null;
         }
     }

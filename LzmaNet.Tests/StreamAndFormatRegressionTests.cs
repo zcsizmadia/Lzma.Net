@@ -144,14 +144,14 @@ public class StreamAndFormatRegressionTests
     }
 
     [Test]
-    public async Task XzBlock_OversizedCompressedSize_ThrowsDataErrorBeforeAllocation()
+    public async Task XzBlock_OversizedCompressedSize_ThrowsBeforeAllocation()
     {
         byte[] header = BuildSingleFilterHeader((ulong)int.MaxValue + 1);
         using var input = new MemoryStream(header);
 
         await Assert.That(() => XzBlock.ReadBlock(
             input, XzConstants.CheckNone, Stream.Null, out _, out _))
-            .ThrowsExactly<LzmaDataErrorException>();
+            .ThrowsExactly<LzmaException>();
     }
 
     [Test]
