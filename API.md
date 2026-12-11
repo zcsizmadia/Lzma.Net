@@ -242,6 +242,34 @@ using (var xz = new XzCompressStream(output, opts))
 
 If a `Write`/`WriteAsync` call throws or is cancelled, the stream is marked failed: later writes and flushes rethrow the original exception, and `Dispose`/`DisposeAsync` release resources without writing the index and footer. The output is then a truncated .xz that readers reject, rather than a valid-looking file that may be missing data. Disposing does not throw in this case, so don't treat the output as complete after catching a write exception.
 
+### Abort
+
+```csharp
+public void Abort()
+```
+
+The stream cannot see a failure in the caller's own loop. If the source read throws or the user cancels, a `using` block still disposes the stream, and disposing seals what was written so far into a valid .xz that passes `xz -t`. Call `Abort()` before the stream is disposed to prevent that: `Dispose`/`DisposeAsync` then wait for block encodes in flight and release resources (and the underlying stream, unless `leaveOpen`) without writing the remaining blocks, the index or the footer. Readers then reject the output as truncated.
+
+`Abort` writes nothing and does not wait, so there is no async variant: the `using` or `await using` that follows does the release. Once the stream is disposed, `Abort` has no effect.
+
+After `Abort`, writes are discarded and flushes do nothing. A wrapper that writes or flushes into the stream from its own `Dispose`, such as a `StreamWriter` or a `BufferedStream`, therefore does not replace your exception with one of its own. If a write had already failed, later writes and flushes still rethrow that failure.
+
+`Abort` is not synchronized. Call it from the code that owns the writes, such as the copy loop's `catch` block, never concurrently with `Write`, `Flush` or `Dispose`: a `Dispose` already running on another thread may still seal the output.
+
+```csharp
+await using var output = File.Create(path);
+await using var xz = new XzCompressStream(output);
+try
+{
+    await source.CopyToAsync(xz, cancellationToken);
+}
+catch
+{
+    xz.Abort();
+    throw;
+}
+```
+
 Use `await using` instead of `using` for async disposal:
 
 ```csharp
@@ -578,6 +606,13 @@ public LzmaAloneDecompressStream(Stream stream, XzDecompressOptions? options = n
 
 `XzDecompressOptions.MaxOutputSize` is honored (recommended for untrusted
 input); `Threads` is ignored (the format has no blocks).
+
+`LzmaAloneCompressStream` writes everything when it is disposed, so a `using`
+block that exits on an exception would still produce a valid `.lzma` file of the
+input buffered so far. Call `Abort()` before it is disposed to write nothing
+instead; later writes are discarded. A failed write (such as the exception
+`Write` throws past `MaxInputSize`) also makes disposing write nothing, and
+later writes and flushes rethrow it.
 
 **Example:**
 

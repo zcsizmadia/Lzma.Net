@@ -12,7 +12,7 @@ namespace LzmaNet;
 /// <summary>
 /// A write-only stream that compresses data into the XZ (.xz) format.
 /// Data written to this stream is compressed and written to the underlying output stream.
-/// Dispose the stream to finalize the XZ output.
+/// Dispose the stream to finalize the XZ output, or call <see cref="Abort"/> first to abandon it.
 /// </summary>
 /// <remarks>
 /// <para>Usage example:</para>
@@ -112,6 +112,8 @@ public sealed class XzCompressStream : Stream
 #endif
     {
         ThrowIfUnwritable();
+        if (_aborted)
+            return;
         try
         {
             EnsureHeader();
@@ -159,16 +161,57 @@ public sealed class XzCompressStream : Stream
     }
 
     /// <summary>
+    /// Abandons the output, so that <see cref="Stream.Dispose()"/> and <see cref="DisposeAsync"/>
+    /// release this stream without writing the remaining blocks, the index or the footer.
+    /// Call it when your own loop fails (the source read throws, the user cancels) before the
+    /// stream is disposed. Otherwise disposing seals what was written so far into a valid .xz
+    /// that no reader can tell from a complete one.
+    /// </summary>
+    /// <remarks>
+    /// <para>The output is left unterminated, so readers report it as truncated; delete it if
+    /// it is a file. Disposing still waits for block encodes in flight and disposes the
+    /// underlying stream unless the stream was created with <c>leaveOpen</c>.</para>
+    /// <para>Abort only marks the stream: it writes nothing and does not wait, so it needs no
+    /// async variant, and the <c>using</c> or <c>await using</c> that follows does the
+    /// release. Later writes are discarded and flushes do nothing, so a wrapper that writes or
+    /// flushes from its own Dispose (a <see cref="StreamWriter"/>, a <see cref="BufferedStream"/>)
+    /// does not replace your exception with one of its own. If a write had already failed,
+    /// later writes and flushes still rethrow that failure. Once the stream is disposed, Abort
+    /// has no effect: the output is final by then.</para>
+    /// <para>Abort is not synchronized. Call it from the code that owns the writes, such as the
+    /// copy loop's <c>catch</c> block, never concurrently with Write, Flush or Dispose: a
+    /// Dispose already running on another thread may still seal the output.</para>
+    /// <code>
+    /// using var xz = new XzCompressStream(File.Create(path));
+    /// try
+    /// {
+    ///     source.CopyTo(xz);
+    /// }
+    /// catch
+    /// {
+    ///     xz.Abort();
+    ///     throw;
+    /// }
+    /// </code>
+    /// </remarks>
+    public void Abort() => _aborted = true;
+
+    private bool _aborted;
+
+    /// <summary>
     /// Flushes the base stream. Input is compressed in whole blocks, when a block fills
     /// and on dispose, so data written since the last full block stays buffered: ending
     /// a block on every flush would reset the dictionary each time.
     /// After a failed or cancelled write, rethrows that write's exception, like a later
     /// write does: the output will be left unterminated, so a flush must not look successful.
+    /// After <see cref="Abort"/>, does nothing.
     /// </summary>
     public override void Flush()
     {
         Portable.ThrowIfDisposed(_disposed, this);
         _failure?.Throw();
+        if (_aborted)
+            return;
         _baseStream.Flush();
     }
 
@@ -177,6 +220,8 @@ public sealed class XzCompressStream : Stream
     {
         Portable.ThrowIfDisposed(_disposed, this);
         _failure?.Throw();
+        if (_aborted)
+            return;
         await _baseStream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -197,6 +242,8 @@ public sealed class XzCompressStream : Stream
 #endif
     {
         ThrowIfUnwritable();
+        if (_aborted)
+            return;
         cancellationToken.ThrowIfCancellationRequested(); // nothing done yet: no need to fault
         try
         {
@@ -515,7 +562,7 @@ public sealed class XzCompressStream : Stream
             bool finalizeThrew = true;
             try
             {
-                if (_failure == null)
+                if (_failure == null && !_aborted)
                     await FinalizeAsync(CancellationToken.None).ConfigureAwait(false);
                 finalizeThrew = false;
             }
@@ -530,10 +577,12 @@ public sealed class XzCompressStream : Stream
                     {
                         await _baseStream.DisposeAsync().ConfigureAwait(false);
                     }
-                    catch when (finalizeThrew)
+                    catch when (finalizeThrew || _aborted || _failure != null)
                     {
-                        // Keep the finalize exception, which names the real cause,
-                        // over the base stream's own failure to flush on dispose.
+                        // Keep the finalize exception, which names the real cause, over
+                        // the base stream's own failure to flush on dispose. After Abort or
+                        // a failed write this Dispose only releases, while the caller's
+                        // exception is usually still propagating: do not replace it.
                     }
                 }
             }
@@ -599,7 +648,7 @@ public sealed class XzCompressStream : Stream
                 bool finalizeThrew = true;
                 try
                 {
-                    if (_failure == null)
+                    if (_failure == null && !_aborted)
                         Finalize_();
                     finalizeThrew = false;
                 }
@@ -616,10 +665,12 @@ public sealed class XzCompressStream : Stream
                         {
                             _baseStream.Dispose();
                         }
-                        catch when (finalizeThrew)
+                        catch when (finalizeThrew || _aborted || _failure != null)
                         {
-                            // Keep the finalize exception, which names the real cause,
-                            // over the base stream's own failure to flush on dispose.
+                            // Keep the finalize exception, which names the real cause, over
+                            // the base stream's own failure to flush on dispose. After Abort or
+                            // a failed write this Dispose only releases, while the caller's
+                            // exception is usually still propagating: do not replace it.
                         }
                     }
                 }
