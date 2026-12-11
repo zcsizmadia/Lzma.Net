@@ -11,7 +11,7 @@ namespace LzmaNet.Tests;
 [RequiresXz]
 public class StreamingDecoderTests
 {
-    private static byte[] MixedData(int length, int seed)
+    internal static byte[] MixedData(int length, int seed)
     {
         // Compressible runs, noise (stored LZMA2 chunks) and long-distance repeats,
         // so small dictionaries force many window slides.
@@ -39,7 +39,7 @@ public class StreamingDecoderTests
         return data;
     }
 
-    private static byte[] Xz(string arguments, byte[] input)
+    internal static byte[] Xz(string arguments, byte[] input)
     {
         using var proc = Process.Start(new ProcessStartInfo
         {
@@ -61,7 +61,7 @@ public class StreamingDecoderTests
     }
 
     /// <summary>Decodes with odd-sized reads, optionally alternating sync and async calls.</summary>
-    private static async Task<byte[]> Decode(byte[] xz, int threads, bool mixSyncAsync, long threshold,
+    internal static async Task<byte[]> Decode(byte[] xz, int threads, bool mixSyncAsync, long threshold,
         long maxOutput = long.MaxValue)
     {
         var options = new XzDecompressOptions { Threads = threads, StreamingThreshold = threshold, MaxOutputSize = maxOutput };
