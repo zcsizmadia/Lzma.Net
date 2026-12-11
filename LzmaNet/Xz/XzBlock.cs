@@ -515,15 +515,115 @@ internal static class XzBlock
     }
 
     /// <summary>
-    /// Writes a single XZ block (header + optional BCJ/Delta filter + LZMA2 data
-    /// + padding + check). The integrity check is computed over the original
-    /// (pre-filter) data, per the XZ specification.
+    /// Room reserved in front of the LZMA2 data for the block header, which is
+    /// written once the compressed size is known: the most any header can take
+    /// (its size byte counts 4-byte units).
     /// </summary>
-    /// <returns>Tuple of (unpadded size, uncompressed size) for the index.</returns>
-    public static (long unpaddedSize, long uncompressedSize) WriteBlock(
-        Stream output, ReadOnlyMemory<byte> uncompressedData,
-        Lzma2Encoder encoder, int checkType,
-        ulong filterId = 0, byte[]? filterProps = null)
+    private const int MaxBlockHeaderSize = 1024;
+
+    /// <summary>
+    /// The most buffer <see cref="EncodeBlock"/> can need for a block of
+    /// <paramref name="uncompressedLength"/> bytes: header room, LZMA2 data,
+    /// padding and check. <see cref="Lzma2Encoder"/> splits a block into chunks of
+    /// at least 4 KiB and never writes a chunk larger than its input plus 6 header
+    /// bytes (one that would expand is stored uncompressed, with 3), then a 1-byte
+    /// end marker. <see cref="BlockOutput"/> enforces this bound.
+    /// </summary>
+    internal static long MaxEncodedBlockSize(int uncompressedLength, int checkType)
+    {
+        long chunks = (uncompressedLength + 4095L) / 4096;
+        return MaxBlockHeaderSize + (long)uncompressedLength + 6 * chunks + 1
+            + 3 + XzConstants.GetCheckSize(checkType);
+    }
+
+    /// <summary>
+    /// The output buffer of a block, written as a stream. It grows by doubling as the
+    /// encoder needs it, never past the block's <see cref="MaxEncodedBlockSize"/> or the
+    /// longest array, and keeps what it grew to for the next block, so a block that
+    /// compresses well never holds its worst case. (A MemoryStream subclass would copy
+    /// every span write twice: MemoryStream routes derived types through Stream's
+    /// array fallback.)
+    /// </summary>
+    internal sealed class BlockOutput(int capacity) : Stream
+    {
+        private long _bound = long.MaxValue;
+        private int _length;
+
+        /// <summary>The block's bytes so far, from offset 0 (header room included).</summary>
+        internal byte[] Buffer { get; private set; } = new byte[capacity];
+
+        /// <summary>The largest buffer this may grow to; tests lower it.</summary>
+        internal int MaxCapacity { get; init; } = Portable.ArrayMaxLength;
+
+        /// <summary>Starts a block of at most <paramref name="bound"/> bytes, after the header room.</summary>
+        internal void Begin(long bound)
+        {
+            _bound = bound;
+            _length = 0;
+            Reserve(MaxBlockHeaderSize);
+            _length = MaxBlockHeaderSize;
+        }
+
+        private void Reserve(int count)
+        {
+            long needed = (long)_length + count;
+            if (needed > _bound) // before the room check: a reused buffer may be larger than this block's bound
+                throw new InvalidOperationException("An XZ block exceeded its computed size bound.");
+            if (needed <= Buffer.Length)
+                return;
+            if (needed > MaxCapacity)
+                throw new LzmaException($"This XZ block is too large for this implementation: its compressed data would exceed the longest array ({MaxCapacity:N0} bytes). Use a smaller BlockSize.");
+            byte[] bigger = new byte[Math.Min(Math.Max(needed, 2L * Buffer.Length), Math.Min(_bound, MaxCapacity))];
+            Buffer.AsSpan(0, _length).CopyTo(bigger);
+            Buffer = bigger;
+        }
+
+        public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
+
+#if !NETSTANDARD2_0
+        public override void Write(ReadOnlySpan<byte> buffer)
+#else
+        public void Write(ReadOnlySpan<byte> buffer)
+#endif
+        {
+            Reserve(buffer.Length);
+            buffer.CopyTo(Buffer.AsSpan(_length));
+            _length += buffer.Length;
+        }
+
+        public override void WriteByte(byte value)
+        {
+            Reserve(1);
+            Buffer[_length++] = value;
+        }
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => _length;
+
+        public override long Position
+        {
+            get => _length;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+    }
+
+    /// <summary>
+    /// Encodes a single XZ block (header + optional BCJ/Delta filter + LZMA2 data
+    /// + padding + check) into <paramref name="output"/>. The integrity check is
+    /// computed over the original (pre-filter) data, per the XZ specification.
+    /// </summary>
+    /// <returns>Where the block starts in <paramref name="output"/>'s buffer, its
+    /// length, and its unpadded size for the index.</returns>
+    internal static (int Start, int Length, long UnpaddedSize) EncodeBlock(
+        ReadOnlyMemory<byte> uncompressedData, Lzma2Encoder encoder, int checkType,
+        ulong filterId, byte[]? filterProps, BlockOutput output)
     {
         // Apply the optional pre-compression filter to a copy of the data.
         byte[]? filteredRented = null;
@@ -540,11 +640,22 @@ internal static class XzBlock
         try
         {
 
-        // Encode LZMA2 data to memory
-        using var lzma2Stream = new MemoryStream();
-        encoder.Encode(lzma2Input, lzma2Stream);
-        int compressedLength = (int)lzma2Stream.Length;
-        var compressedData = lzma2Stream.GetBuffer().AsSpan(0, compressedLength);
+        // LZMA2 data, padding and check go behind the header room.
+        output.Begin(MaxEncodedBlockSize(uncompressedData.Length, checkType));
+        encoder.Encode(lzma2Input, output);
+        int compressedLength = (int)output.Position - MaxBlockHeaderSize;
+
+        // Padding for compressed data to 4-byte alignment
+        int dataPadding = (4 - (compressedLength % 4)) % 4;
+        for (int i = 0; i < dataPadding; i++)
+            output.WriteByte(0);
+
+        // Write check (over the ORIGINAL, pre-filter data per the XZ spec)
+        int checkSize = XzConstants.GetCheckSize(checkType);
+        if (checkSize > 0)
+        {
+            WriteCheck(output, checkType, uncompressedData.Span, checkSize);
+        }
 
         // Build block header
         //   1 byte: header size / 4 - 1
@@ -595,31 +706,15 @@ internal static class XzBlock
         byte[] headerBytes = headerStream.ToArray();
         headerBytes[0] = (byte)(totalHeaderSize / 4 - 1);
 
-        // Compute and append CRC32
-        Span<byte> crc = stackalloc byte[4];
-        Crc32.WriteLE(headerBytes.AsSpan(0, totalHeaderSize - 4), crc);
-
-        output.Write(headerBytes);
-        output.Write(crc);
-
-        // Write compressed data
-        output.Write(compressedData);
-
-        // Padding for compressed data to 4-byte alignment
-        int dataPadding = (4 - (compressedLength % 4)) % 4;
-        for (int i = 0; i < dataPadding; i++)
-            output.WriteByte(0);
-
-        // Write check (over the ORIGINAL, pre-filter data per the XZ spec)
-        int checkSize = XzConstants.GetCheckSize(checkType);
-        if (checkSize > 0)
-        {
-            WriteCheck(output, checkType, uncompressedData.Span, checkSize);
-        }
+        // Place the header, then its CRC32, right in front of the LZMA2 data
+        byte[] buffer = output.Buffer;
+        int start = MaxBlockHeaderSize - totalHeaderSize;
+        headerBytes.CopyTo(buffer, start);
+        Crc32.WriteLE(headerBytes, buffer.AsSpan(MaxBlockHeaderSize - 4, 4));
 
         // Unpadded size = header + compressed data + check (no padding included)
         long unpaddedSize = totalHeaderSize + compressedLength + checkSize;
-        return (unpaddedSize, uncompressedData.Length);
+        return (start, (int)output.Position - start, unpaddedSize);
 
         }
         finally
@@ -630,127 +725,37 @@ internal static class XzBlock
     }
 
     /// <summary>
-    /// Asynchronously writes a single XZ block (header + optional filter + LZMA2
-    /// data + padding + check).
+    /// Encodes a single XZ block into <paramref name="buffer"/> (a new one when
+    /// <c>null</c>) and writes it to <paramref name="output"/>.
+    /// </summary>
+    /// <returns>Tuple of (unpadded size, uncompressed size) for the index.</returns>
+    public static (long unpaddedSize, long uncompressedSize) WriteBlock(
+        Stream output, ReadOnlyMemory<byte> uncompressedData,
+        Lzma2Encoder encoder, int checkType,
+        ulong filterId = 0, byte[]? filterProps = null, BlockOutput? buffer = null)
+    {
+        buffer ??= new BlockOutput(MaxBlockHeaderSize + 4096);
+        var (start, length, unpaddedSize) = EncodeBlock(
+            uncompressedData, encoder, checkType, filterId, filterProps, buffer);
+        output.Write(buffer.Buffer, start, length);
+        return (unpaddedSize, uncompressedData.Length);
+    }
+
+    /// <summary>
+    /// Encodes a single XZ block into <paramref name="buffer"/> and writes it to
+    /// <paramref name="output"/> asynchronously.
     /// </summary>
     /// <returns>Tuple of (unpadded size, uncompressed size) for the index.</returns>
     public static async Task<(long unpaddedSize, long uncompressedSize)> WriteBlockAsync(
         Stream output, ReadOnlyMemory<byte> uncompressedData,
-        Lzma2Encoder encoder, int checkType,
-        ulong filterId = 0, byte[]? filterProps = null,
-        CancellationToken cancellationToken = default)
+        Lzma2Encoder encoder, int checkType, ulong filterId, byte[]? filterProps,
+        BlockOutput buffer, CancellationToken cancellationToken = default)
     {
-        byte[]? filteredRented = null;
-        ReadOnlyMemory<byte> lzma2Input = uncompressedData;
-        if (filterId != 0)
-        {
-            filteredRented = ArrayPool<byte>.Shared.Rent(Math.Max(uncompressedData.Length, 1));
-            uncompressedData.Span.CopyTo(filteredRented);
-            FilterFactory.Create(filterId, filterProps)
-                .Encode(filteredRented.AsSpan(0, uncompressedData.Length), 0);
-            lzma2Input = filteredRented.AsMemory(0, uncompressedData.Length);
-        }
-
-        try
-        {
-
-        // Encode LZMA2 data to memory (CPU-bound, stays sync)
-        using var lzma2Stream = new MemoryStream();
-        encoder.Encode(lzma2Input, lzma2Stream);
-        int compressedLength = (int)lzma2Stream.Length;
-
-        // Build block header (same as sync version)
-        using var headerStream = new MemoryStream();
-        headerStream.WriteByte(0);
-
-        int numFilters = filterId != 0 ? 2 : 1;
-        byte blockFlags = (byte)(numFilters - 1);
-        blockFlags |= 0x40;
-        blockFlags |= 0x80;
-        headerStream.WriteByte(blockFlags);
-
-        WriteMultibyteInt(headerStream, (ulong)compressedLength);
-        WriteMultibyteInt(headerStream, (ulong)uncompressedData.Length);
-
-        if (filterId != 0)
-        {
-            WriteMultibyteInt(headerStream, filterId);
-            WriteMultibyteInt(headerStream, (ulong)(filterProps?.Length ?? 0));
-            if (filterProps is { Length: > 0 })
-                headerStream.Write(filterProps, 0, filterProps.Length);
-        }
-
-        WriteMultibyteInt(headerStream, XzConstants.FilterIdLzma2);
-        WriteMultibyteInt(headerStream, 1);
-        headerStream.WriteByte(encoder.DictionarySizeByte);
-
-        int headerContentLen = (int)headerStream.Position;
-        int totalHeaderSize = ((headerContentLen + 4 + 3) / 4) * 4;
-        int paddingNeeded = totalHeaderSize - 4 - headerContentLen;
-        for (int i = 0; i < paddingNeeded; i++)
-            headerStream.WriteByte(0);
-
-        byte[] headerBytes = headerStream.ToArray();
-        headerBytes[0] = (byte)(totalHeaderSize / 4 - 1);
-
-        byte[] crc = new byte[4];
-        Crc32.WriteLE(headerBytes.AsSpan(0, totalHeaderSize - 4), crc);
-
-        // Write header + CRC async
-        await output.WriteAsync(headerBytes, cancellationToken).ConfigureAwait(false);
-        await output.WriteAsync(crc, cancellationToken).ConfigureAwait(false);
-
-        // Write compressed data async
-        await output.WriteAsync(
-            lzma2Stream.GetBuffer().AsMemory(0, compressedLength), cancellationToken).ConfigureAwait(false);
-
-        // Padding for compressed data to 4-byte alignment
-        int dataPadding = (4 - (compressedLength % 4)) % 4;
-        if (dataPadding > 0)
-        {
-            await output.WriteAsync(new byte[dataPadding], cancellationToken).ConfigureAwait(false);
-        }
-
-        // Write check (over the ORIGINAL, pre-filter data per the XZ spec)
-        int checkSize = XzConstants.GetCheckSize(checkType);
-        if (checkSize > 0)
-        {
-            byte[] checkBuf = ComputeCheck(checkType, uncompressedData.Span, checkSize);
-            await output.WriteAsync(checkBuf, cancellationToken).ConfigureAwait(false);
-        }
-
-        long unpaddedSize = totalHeaderSize + compressedLength + checkSize;
+        // Encoding is CPU-bound and stays sync
+        var (start, length, unpaddedSize) = EncodeBlock(
+            uncompressedData, encoder, checkType, filterId, filterProps, buffer);
+        await output.WriteAsync(buffer.Buffer.AsMemory(start, length), cancellationToken).ConfigureAwait(false);
         return (unpaddedSize, uncompressedData.Length);
-
-        }
-        finally
-        {
-            if (filteredRented != null)
-                ArrayPool<byte>.Shared.Return(filteredRented);
-        }
-    }
-
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-    private static byte[] ComputeCheck(int checkType, ReadOnlySpan<byte> data, int checkSize)
-    {
-        byte[] checkBuf = new byte[checkSize];
-
-        switch (checkType)
-        {
-            case XzConstants.CheckNone:
-                break;
-            case XzConstants.CheckCrc32:
-                Crc32.WriteLE(data, checkBuf);
-                break;
-            case XzConstants.CheckCrc64:
-                Crc64.WriteLE(data, checkBuf);
-                break;
-            case XzConstants.CheckSha256:
-                Portable.Sha256(data, checkBuf);
-                break;
-        }
-
-        return checkBuf;
     }
 
     private static void WriteCheck(Stream output, int checkType, ReadOnlySpan<byte> data, int checkSize)

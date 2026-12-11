@@ -426,7 +426,7 @@ When `null` and the full input size is known up front (one-shot `XzCompressor.Co
 public int? BlockSize { get; set; } = null;
 ```
 
-XZ block size in bytes. Must be at least 4096 (4 KB). When `null`, defaults to `max(dictionarySize × 2, 1 MB)`. Smaller blocks reduce peak memory and enable parallel decompression and fine-grained random access (`XzSeekableStream`); larger blocks can improve compression ratio.
+XZ block size in bytes. Must be between 4096 (4 KB) and `XzCompressOptions.MaxBlockSize`, the longest array the runtime allows (2,147,483,591 bytes on .NET), because a block's input is buffered in one array until the block is full. Writes of any size are taken a block at a time. When `null`, defaults to `max(dictionarySize × 2, 1 MB)`. Smaller blocks reduce peak memory and enable parallel decompression and fine-grained random access (`XzSeekableStream`); larger blocks can improve compression ratio.
 
 ---
 
@@ -487,7 +487,7 @@ Validates all option values. Throws `ArgumentOutOfRangeException` if any are inv
 - `Preset` must be 0–9
 - `Threads` must be ≥ 0
 - `DictionarySize` (if set) must be ≥ 4096
-- `BlockSize` (if set) must be ≥ 4096
+- `BlockSize` (if set) must be 4096 to `MaxBlockSize` (the longest array the runtime allows)
 - `Filter` must be a defined `XzFilterType` value
 - `DeltaDistance` must be 1–256 when `Filter` is `Delta`
 
