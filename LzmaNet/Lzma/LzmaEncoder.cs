@@ -192,9 +192,96 @@ internal sealed class LzmaEncoder : IDisposable
     public long EncodeChunk(ReadOnlySpan<byte> block, int chunkStart, int chunkLen, Stream output,
                             long sizeLimit = long.MaxValue)
     {
+        var rc = new RangeEncoder(output);
         return _props.OptimalParse
-            ? EncodeChunkOptimal(block, chunkStart, chunkLen, output, sizeLimit)
-            : EncodeChunkFast(block, chunkStart, chunkLen, output, sizeLimit);
+            ? EncodeChunkOptimal(block, chunkStart, chunkLen, rc, sizeLimit)
+            : EncodeChunkFast(block, chunkStart, chunkLen, rc, sizeLimit);
+    }
+
+    // ---- Output-size-limited encoding (MicroLZMA) ----
+
+    /// <summary>
+    /// How far one LZMA symbol can carry the output past the size checked at the
+    /// previous symbol boundary: the pending cache bytes are already counted there,
+    /// and a symbol has well under 64 bits, each normalizing at most once.
+    /// </summary>
+    internal const int OutLimitSlack = 128;
+
+    private long _outLimit;            // 0: unlimited
+    private bool _outLimitHit;
+    private RangeEncoder.Checkpoint _outCheckpoint;
+    private int _outCheckpointPos;
+
+    /// <summary>
+    /// Encodes as much of <paramref name="input"/> as fits in <paramref name="outputLimit"/>
+    /// bytes, as one complete LZMA stream (range coder init byte included, no end
+    /// marker). Mirrors liblzma's output-size-limited LZMA1 encoding
+    /// (<c>lzma_lzma_set_out_limit</c>): after every symbol the encoder checks what a
+    /// flush would produce, and the first symbol that would not fit is discarded and
+    /// ends the stream. Resets state and dictionary.
+    /// </summary>
+    /// <param name="input">Uncompressed data.</param>
+    /// <param name="buffer">Receives the stream; at least <paramref name="outputLimit"/> +
+    /// <see cref="OutLimitSlack"/> bytes.</param>
+    /// <param name="outputLimit">Maximum stream size, at least 5 (an empty stream).</param>
+    /// <param name="consumed">Number of input bytes the stream encodes.</param>
+    /// <returns>Number of bytes written to <paramref name="buffer"/>.</returns>
+    public int EncodeLimited(ReadOnlySpan<byte> input, byte[] buffer, int outputLimit, out int consumed)
+    {
+        if (outputLimit < 5)
+            throw new ArgumentOutOfRangeException(nameof(outputLimit));
+        if (buffer.Length < (long)outputLimit + OutLimitSlack)
+            throw new ArgumentException("Buffer is too small for the output limit.", nameof(buffer));
+
+        ResetState();
+        ResetDictionary();
+        Append(input);
+
+        var rc = new RangeEncoder(buffer);
+        _outLimit = outputLimit;
+        _outLimitHit = false;
+        _outCheckpoint = rc.Save();
+        _outCheckpointPos = 0;
+        try
+        {
+            long written = _props.OptimalParse
+                ? EncodeChunkOptimal(input, 0, input.Length, rc, long.MaxValue)
+                : EncodeChunkFast(input, 0, input.Length, rc, long.MaxValue);
+            consumed = _outLimitHit ? _outCheckpointPos : input.Length;
+            return (int)written;
+        }
+        finally
+        {
+            // Leave unlimited mode fully: the optimal parser also tests _outLimitHit.
+            _outLimit = 0;
+            _outLimitHit = false;
+        }
+    }
+
+    /// <summary>
+    /// Called at every symbol boundary, with <paramref name="pos"/> the position after
+    /// the symbols encoded so far. With an output limit active, checks whether the
+    /// stream would still fit if it ended here: if so, records the boundary; if not,
+    /// rewinds the coder to the previous boundary. Returns true once the limit is hit,
+    /// after which the caller must stop encoding (and still flush).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool OutLimitReached(RangeEncoder rc, int pos)
+        => _outLimit != 0 && CheckOutLimit(rc, pos);
+
+    private bool CheckOutLimit(RangeEncoder rc, int pos)
+    {
+        if (_outLimitHit)
+            return true;
+        if (rc.FlushedSize > _outLimit)
+        {
+            rc.Restore(_outCheckpoint);
+            _outLimitHit = true;
+            return true;
+        }
+        _outCheckpoint = rc.Save();
+        _outCheckpointPos = pos;
+        return false;
     }
 
     // Match lists for the fast parser's one-step lookahead (the current list
@@ -216,9 +303,8 @@ internal sealed class LzmaEncoder : IDisposable
     /// Otherwise the finder sits at <c>pos</c> without having searched it.
     /// </remarks>
     private long EncodeChunkFast(ReadOnlySpan<byte> block, int chunkStart, int chunkLen,
-                                 Stream output, long sizeLimit)
+                                 RangeEncoder rc, long sizeLimit)
     {
-        var rc = new RangeEncoder(output);
         int pos = chunkStart;
         int chunkEnd = chunkStart + chunkLen;
         bool limited = sizeLimit != long.MaxValue;
@@ -233,6 +319,11 @@ internal sealed class LzmaEncoder : IDisposable
 
         while (pos < chunkEnd)
         {
+            // Every iteration encodes exactly one symbol, so the top of the loop
+            // is a symbol boundary.
+            if (OutLimitReached(rc, pos))
+                break;
+
             if (ShouldAbandonChunk(rc.BytesWritten, sizeLimit, limited, pos, chunkStart))
             {
                 _matchFinder.Skip(chunkEnd - pos);
@@ -376,6 +467,7 @@ internal sealed class LzmaEncoder : IDisposable
             pos += lenMain;
         }
 
+        OutLimitReached(rc, pos); // the last symbol must fit too
         rc.FlushData();
         return rc.BytesWritten;
     }
@@ -862,9 +954,8 @@ internal sealed class LzmaEncoder : IDisposable
     }
 
     private long EncodeChunkOptimal(ReadOnlySpan<byte> block, int chunkStart, int chunkLen,
-                                    Stream output, long sizeLimit)
+                                    RangeEncoder rc, long sizeLimit)
     {
-        var rc = new RangeEncoder(output);
         int pos = chunkStart;
         int chunkEnd = chunkStart + chunkLen;
         bool limited = sizeLimit != long.MaxValue;
@@ -875,6 +966,11 @@ internal sealed class LzmaEncoder : IDisposable
 
         while (pos < chunkEnd)
         {
+            // A symbol boundary: each iteration below encodes one symbol, except
+            // the parse window, which checks after each of its symbols itself.
+            if (OutLimitReached(rc, pos))
+                break;
+
             if (ShouldAbandonChunk(rc.BytesWritten, sizeLimit, limited, pos, chunkStart))
             {
                 _matchFinder.Skip(chunkEnd - pos);
@@ -995,13 +1091,19 @@ internal sealed class LzmaEncoder : IDisposable
                 int back = _optOpsBack![i];
                 int len = _optOpsLen![i];
                 EmitOp(rc, block, ref pos, back == -1 ? -1 : back, len, literal: back == -1);
+                // Not after the window's last symbol: the loop top checks that one.
+                if (i > 0 && OutLimitReached(rc, pos))
+                    break;
             }
+            if (_outLimitHit)
+                break;
 
             // Sync the finder: positions pos0..pos0+lastRead were visited; the
             // path consumed lenEnd bytes total.
             _matchFinder.Skip(lenEnd - lastRead);
         }
 
+        OutLimitReached(rc, pos); // the last symbol must fit too
         rc.FlushData();
         return rc.BytesWritten;
     }
