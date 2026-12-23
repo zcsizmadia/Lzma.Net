@@ -37,10 +37,15 @@ jobs:
 
           - os: macos-latest      # macOS ARM64
             rid: osx-arm64
+            # The slowest runner. The Linux and Windows ARM64 jobs cover .NET 8 and 10.
+            test-frameworks: net11.0
 
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }} # If evaluates to 'null' for they run on the host
     name: build (${{ matrix.rid }})
+    env:
+      # Empty, except where the matrix sets it: all supported versions (Directory.Build.props).
+      TestTargetFrameworks: ${{ matrix.test-frameworks }}
 
     steps:
       # action/checkout fails on Alpine Arm64 without this fix
