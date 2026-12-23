@@ -28,16 +28,30 @@ jobs:
           dotnet-version: |
             11.0.x
 
+      # The package comes from the build of the exact commit being released, never from
+      # another commit's build. The release can be published while that build still runs.
+      - name: Wait for this commit's build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id="$(gh run list -R "$GITHUB_REPOSITORY" --workflow build.yml --branch main --event push \
+                 --commit "$GITHUB_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+          if [[ -z "$id" ]]; then
+            echo "::error::No build of main found for commit $GITHUB_SHA"
+            exit 1
+          fi
+
+          echo "Waiting for build $id of $GITHUB_SHA"
+          gh run watch "$id" -R "$GITHUB_REPOSITORY" --exit-status --interval 30 > /dev/null
+          echo "BUILD_RUN_ID=$id" >> "$GITHUB_ENV"
+
       - name: Download nupkg from build workflow
         uses: dawidd6/action-download-artifact@v20
         with:
-          workflow: build.yml
-          workflow_conclusion: success
-          branch: main             # Strictly target the main branch
+          run_id: ${{ env.BUILD_RUN_ID }}
           name: nuget-package
           path: ./nupkgs
-          check_artifacts: true    # Ensures the workflow actually has the named artifact
-          search_artifacts: true   # Finds the latest run that actually contains this artifact
 
       - name: Check nupkg version
         shell: bash
