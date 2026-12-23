@@ -625,8 +625,28 @@ Configuration for XZ decompression.
 | `Threads` | `int` | `1` | `0` = all CPUs, `1` = single-threaded, `N` = up to N threads. Parallelism applies per XZ block. |
 | `MaxOutputSize` | `long` | `long.MaxValue` | Maximum total decompressed bytes before `LzmaMemoryLimitException` is thrown. Enforced **before** any allocation — protects against decompression bombs. For `XzSeekableStream`, applies per block. |
 | `Progress` | `IProgress<long>?` | `null` | Reports cumulative decompressed bytes, once per decoded block. |
+| `BufferPool` | `ArrayPool<byte>` | `ArrayPool<byte>.Shared` | Pool that block buffers are rented from and returned to. `null` is rejected by `Validate`. See below. |
 
-Used by `XzCompressor.Decompress(data, options)`, `new XzDecompressStream(stream, options, leaveOpen)`, and `XzSeekableStream`.
+Used by `XzCompressor.Decompress(data, options)`, `new XzDecompressStream(stream, options, leaveOpen)`, `XzSeekableStream` and `LzmaAloneDecompressStream`.
+
+### BufferPool
+
+A block decoded whole is held in one buffer of its uncompressed size, up to `Threads + 1` of them at a time. A block decoded a chunk at a time (see [Large Blocks](#large-blocks)) uses a window that is not pooled.
+
+- **`ArrayPool<byte>.Shared` (default)** reuses these buffers across streams, which suits a server that decodes many files. Its large arrays stay resident after the streams are disposed, until later gen-2 collections trim them (arrays idle for about a minute; sooner under memory pressure).
+- **A pool of your own** keeps nothing once you drop it. Use one per decode, or one per batch, when a long-lived application should not keep the memory:
+
+```csharp
+var pool = ArrayPool<byte>.Create(maxArrayLength: 64 << 20, maxArraysPerBucket: threads + 1);
+using (var xz = new XzDecompressStream(input,
+           new XzDecompressOptions { Threads = threads, BufferPool = pool }))
+    xz.CopyTo(output);
+// pool and its arrays are collected once unreferenced
+```
+
+`ArrayPool<byte>.Create()` without arguments pools arrays up to 1 MiB only, so larger buffers would be allocated and dropped for every block. Without reuse across streams, every decode allocates its own buffers: decoding many files this way allocates far more than with the shared pool.
+
+The pool is used from several threads at once when `Threads` is above 1. Every array rented from it is returned to it exactly once: when the data has been read, when a read fails, or on Dispose. `XzSeekableStream` keeps the last block it decoded whole until Dispose.
 
 ---
 

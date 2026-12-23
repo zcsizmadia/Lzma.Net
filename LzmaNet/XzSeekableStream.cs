@@ -48,6 +48,7 @@ public sealed class XzSeekableStream : Stream
     private readonly Stream _baseStream;
     private readonly bool _leaveOpen;
     private readonly long _maxBlockOutputSize;
+    private readonly ArrayPool<byte> _pool; // XzDecompressOptions.BufferPool
     private readonly List<BlockEntry> _blocks = new();
     private readonly long _totalUncompressedSize;
 
@@ -87,6 +88,7 @@ public sealed class XzSeekableStream : Stream
         opts.Validate();
         _maxBlockOutputSize = opts.MaxOutputSize;
         _maxCachedBlockSize = Math.Min(opts.MaxCachedBlockSize, Portable.ArrayMaxLength);
+        _pool = opts.BufferPool;
         _leaveOpen = leaveOpen;
 
         _totalUncompressedSize = ParseStreams();
@@ -211,7 +213,7 @@ public sealed class XzSeekableStream : Stream
 
         var entry = _blocks[blockIndex];
         _baseStream.Position = entry.CompressedOffset;
-        if (!XzBlock.ReadBlockToBuffer(_baseStream, entry.CheckType,
+        if (!XzBlock.ReadBlockToBuffer(_baseStream, entry.CheckType, _pool,
                 out byte[]? buffer, out int length,
                 out long unpaddedSize, out long uncompressedSize, _maxBlockOutputSize,
                 entry.UncompressedSize, entry.UnpaddedSize))
@@ -222,7 +224,7 @@ public sealed class XzSeekableStream : Stream
         if (uncompressedSize != entry.UncompressedSize)
         {
             if (buffer != null)
-                ArrayPool<byte>.Shared.Return(buffer);
+                _pool.Return(buffer);
             throw new LzmaDataErrorException(
                 $"XZ block size ({uncompressedSize}) does not match the index record ({entry.UncompressedSize}).");
         }
@@ -230,7 +232,7 @@ public sealed class XzSeekableStream : Stream
         if (unpaddedSize != entry.UnpaddedSize)
         {
             if (buffer != null)
-                ArrayPool<byte>.Shared.Return(buffer);
+                _pool.Return(buffer);
             throw UnpaddedSizeMismatch(unpaddedSize, entry);
         }
 
@@ -424,7 +426,7 @@ public sealed class XzSeekableStream : Stream
     {
         if (_cachedBlockBuffer != null)
         {
-            ArrayPool<byte>.Shared.Return(_cachedBlockBuffer);
+            _pool.Return(_cachedBlockBuffer);
             _cachedBlockBuffer = null;
             _cachedBlockIndex = -1;
             _cachedBlockLength = 0;

@@ -29,7 +29,7 @@ internal static class XzBlock
     public static bool ReadBlock(Stream stream, int checkType, Stream output,
                                   out long unpaddedSize, out long uncompressedSize)
     {
-        bool hasBlock = ReadBlockToBuffer(stream, checkType, out byte[]? buffer,
+        bool hasBlock = ReadBlockToBuffer(stream, checkType, ArrayPool<byte>.Shared, out byte[]? buffer,
             out int length, out unpaddedSize, out uncompressedSize);
         if (!hasBlock)
             return false;
@@ -56,6 +56,7 @@ internal static class XzBlock
     /// does the same for the compressed data (plus header and check).
     /// </summary>
     internal static bool ReadBlockToBuffer(Stream stream, int checkType,
+        ArrayPool<byte> pool,
         out byte[]? outputBuffer, out int outputLength,
         out long unpaddedSize, out long uncompressedSize,
         long maxOutputSize = long.MaxValue, long expectedUncompressedSize = -1, long expectedUnpaddedSize = -1)
@@ -68,7 +69,7 @@ internal static class XzBlock
         byte[]? header = ReadBlockHeaderBytes(stream);
         if (header == null)
             return false; // Index indicator
-        ReadBlockBodyToBuffer(stream, header, checkType, out outputBuffer, out outputLength,
+        ReadBlockBodyToBuffer(stream, header, checkType, pool, out outputBuffer, out outputLength,
             out unpaddedSize, out uncompressedSize, maxOutputSize,
             expectedUncompressedSize, expectedUnpaddedSize);
         return true;
@@ -157,6 +158,7 @@ internal static class XzBlock
     /// <paramref name="expectedUnpaddedSize"/>.
     /// </summary>
     internal static void ReadBlockBodyToBuffer(Stream stream, byte[] headerBuf, int checkType,
+        ArrayPool<byte> pool,
         out byte[]? outputBuffer, out int outputLength,
         out long unpaddedSize, out long uncompressedSize,
         long maxOutputSize, long expectedUncompressedSize = -1, long expectedUnpaddedSize = -1)
@@ -287,7 +289,7 @@ internal static class XzBlock
                 }
                 else
                 {
-                    compressedRented = ReadToPooledBuffer(stream, compressedLength);
+                    compressedRented = ReadToPooledBuffer(stream, compressedLength, pool);
                     compressedData = compressedRented.AsMemory(0, compressedLength);
                 }
             }
@@ -296,7 +298,7 @@ internal static class XzBlock
                 // LZMA2 chunk headers let us stop exactly at the end marker.
                 compDataSize = ReadCompressedDataWithoutSize(stream, lzma2DictSize,
                     hasUncompressedSize ? uncompSizeField : -1,
-                    bcjFilters, checkType, out outputBuffer, out outputLength,
+                    bcjFilters, checkType, pool, out outputBuffer, out outputLength,
                     out uncompressedSize, out unpaddedSize, headerSize, maxOutputSize, maxCompressedSize);
                 return; // Already handled output, padding, and check
             }
@@ -315,7 +317,7 @@ internal static class XzBlock
                         $"XZ block claims {decodedSize:N0} uncompressed bytes, exceeding the configured limit.");
 
                 byte[] decompBuf = DecodeLzma2(
-                    compressedData, lzma2DictSize, decodedSize,
+                    compressedData, lzma2DictSize, decodedSize, pool,
                     out int decompressed);
 
                 try
@@ -359,13 +361,13 @@ internal static class XzBlock
                 finally
                 {
                     if (!ReferenceEquals(decompBuf, outputBuffer) && decompBuf.Length > 0)
-                        ArrayPool<byte>.Shared.Return(decompBuf);
+                        pool.Return(decompBuf);
                 }
             }
             finally
             {
                 if (compressedRented != null)
-                    ArrayPool<byte>.Shared.Return(compressedRented);
+                    pool.Return(compressedRented);
             }
         }
     }
@@ -448,16 +450,16 @@ internal static class XzBlock
 
     /// <summary>
     /// Decodes LZMA2 data into an exactly sized pooled buffer.
-    /// Returns a buffer from ArrayPool that must be returned by the caller.
+    /// The caller returns the buffer to <paramref name="pool"/>.
     /// </summary>
     private static byte[] DecodeLzma2(ReadOnlyMemory<byte> compressedData, int dictSize,
-        long uncompressedSize, out int written)
+        long uncompressedSize, ArrayPool<byte> pool, out int written)
     {
         if (uncompressedSize < 0 || uncompressedSize > Portable.ArrayMaxLength)
             throw new LzmaException(BlockTooLarge);
 
         int size = (int)uncompressedSize;
-        byte[] buf = ArrayPool<byte>.Shared.Rent(Math.Max(size, 1));
+        byte[] buf = pool.Rent(Math.Max(size, 1));
         try
         {
             using var decoder = new Lzma2Decoder(dictSize);
@@ -468,7 +470,7 @@ internal static class XzBlock
         }
         catch
         {
-            ArrayPool<byte>.Shared.Return(buf);
+            pool.Return(buf);
             throw;
         }
     }
@@ -479,7 +481,7 @@ internal static class XzBlock
     /// </summary>
     private static long ReadCompressedDataWithoutSize(Stream stream, int dictSize,
         long expectedUncompSize, (IBcjFilter Filter, uint StartPosition)[]? bcjFilters,
-        int checkType, out byte[] outputBuffer, out int outputLength,
+        int checkType, ArrayPool<byte> pool, out byte[] outputBuffer, out int outputLength,
         out long uncompressedSize, out long unpaddedSize, int headerSize,
         long maxOutputSize, long maxCompressedSize)
     {
@@ -519,7 +521,7 @@ internal static class XzBlock
                 $"XZ block decodes to more than {maxOutputSize:N0} bytes, exceeding the configured limit.");
 
         int compressedSize = compressedData.Length;
-        byte[] decompBuf = DecodeLzma2(compressedData, dictSize, decodedSize, out int decompressed);
+        byte[] decompBuf = DecodeLzma2(compressedData, dictSize, decodedSize, pool, out int decompressed);
         try
         {
             if (bcjFilters != null)
@@ -556,7 +558,7 @@ internal static class XzBlock
         finally
         {
             if (!ReferenceEquals(decompBuf, outputBuffer))
-                ArrayPool<byte>.Shared.Return(decompBuf);
+                pool.Return(decompBuf);
         }
     }
 
@@ -1093,9 +1095,9 @@ internal static class XzBlock
         }
     }
 
-    private static byte[] ReadToPooledBuffer(Stream input, int count)
+    private static byte[] ReadToPooledBuffer(Stream input, int count, ArrayPool<byte> pool)
     {
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(Math.Max(1, Math.Min(count, 65536)));
+        byte[] buffer = pool.Rent(Math.Max(1, Math.Min(count, 65536)));
         int offset = 0;
         try
         {
@@ -1104,9 +1106,9 @@ internal static class XzBlock
                 if (offset == buffer.Length)
                 {
                     int newSize = (int)Math.Min((long)count, (long)buffer.Length * 2);
-                    byte[] larger = ArrayPool<byte>.Shared.Rent(newSize);
+                    byte[] larger = pool.Rent(newSize);
                     buffer.AsSpan(0, offset).CopyTo(larger);
-                    ArrayPool<byte>.Shared.Return(buffer);
+                    pool.Return(buffer);
                     buffer = larger;
                 }
 
@@ -1119,7 +1121,7 @@ internal static class XzBlock
         }
         catch
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            pool.Return(buffer);
             throw;
         }
     }
