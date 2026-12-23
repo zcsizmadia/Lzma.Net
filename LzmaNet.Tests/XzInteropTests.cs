@@ -365,18 +365,25 @@ public class XzInteropTests
 }
 
 /// <summary>
-/// Skips all tests in the class when the xz command-line tool is not available.
+/// Skips tests when the xz command-line tool is not installed. In CI they never skip:
+/// there, a missing xz fails them, so a changed runner image cannot drop the interop
+/// coverage unnoticed.
 /// </summary>
 public class RequiresXzAttribute : SkipAttribute
 {
+    // Checked once. Only a failure to start xz means that it is missing: a slow start on
+    // a busy machine does not, and an xz that starts but fails should fail the tests.
+    private static readonly Lazy<bool> s_isInstalled = new(IsInstalled);
+
+    private static readonly bool s_isCi =
+        string.Equals(Environment.GetEnvironmentVariable("CI"), "true", StringComparison.OrdinalIgnoreCase);
+
     public RequiresXzAttribute() : base("xz command-line tool is not available") { }
 
     public override Task<bool> ShouldSkip(TestRegisteredContext context)
-    {
-        return Task.FromResult(!CheckXzAvailable());
-    }
+        => Task.FromResult(!s_isCi && !s_isInstalled.Value);
 
-    private static bool CheckXzAvailable()
+    private static bool IsInstalled()
     {
         try
         {
@@ -385,14 +392,13 @@ public class RequiresXzAttribute : SkipAttribute
                 FileName = "xz",
                 Arguments = "--version",
                 RedirectStandardOutput = true,
-                RedirectStandardError = true,
                 UseShellExecute = false,
                 CreateNoWindow = true,
             });
-            proc?.WaitForExit(5000);
-            return proc?.ExitCode == 0;
+            proc!.StandardOutput.ReadToEnd();
+            return true;
         }
-        catch
+        catch (System.ComponentModel.Win32Exception)
         {
             return false;
         }

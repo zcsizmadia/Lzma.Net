@@ -16,7 +16,8 @@
 
   <PropertyGroup Condition="'$(CI)' == 'true'">
     <ClassLibTargetFrameworks>$(DefaultTargetFrameworks);$(PortableTargetFrameworks)</ClassLibTargetFrameworks>
-    <TestTargetFrameworks>$(DefaultTargetFrameworks)</TestTargetFrameworks>
+    <!-- A CI job can set TestTargetFrameworks in its environment to test fewer. -->
+    <TestTargetFrameworks Condition="'$(TestTargetFrameworks)' == ''">$(DefaultTargetFrameworks)</TestTargetFrameworks>
     <BenchmarkTargetFramework>$(DefaultTargetFramework)</BenchmarkTargetFramework>
   </PropertyGroup>
 
