@@ -575,8 +575,8 @@ internal static class XzBlock
     /// <summary>
     /// The most buffer <see cref="EncodeBlock"/> can need for a block of
     /// <paramref name="uncompressedLength"/> bytes: header room, LZMA2 data,
-    /// padding and check. <see cref="Lzma2Encoder"/> splits a block into chunks of
-    /// at least 4 KiB and never writes a chunk larger than its input plus 6 header
+    /// padding and check. <see cref="Lzma2Encoder"/>'s chunks all cover at least 4 KiB,
+    /// except a block's last, and it never writes a chunk larger than its input plus 6 header
     /// bytes (one that would expand is stored uncompressed, with 3), then a 1-byte
     /// end marker. <see cref="BlockOutput"/> enforces this bound.
     /// </summary>

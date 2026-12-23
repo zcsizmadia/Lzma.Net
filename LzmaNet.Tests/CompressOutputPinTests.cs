@@ -71,6 +71,8 @@ public class CompressOutputPinTests
         Threads = threads,
     };
 
+    // The hashes are 5.8.4.5's output, except where the encoder changed on purpose since:
+    // blocks of more than 64 KiB (LZMA2 chunks of up to 2 MiB), and preset 3 extreme (xz's settings).
     [Test]
     [Arguments(0, false, XzCheckType.Crc64, XzFilterType.None, 65536, 0, Length, false, "01339176cac6d9a4")]
     [Arguments(1, false, XzCheckType.Crc64, XzFilterType.None, 65536, 0, Length, false, "e399ddb959fe8df1")]
@@ -92,11 +94,11 @@ public class CompressOutputPinTests
     [Arguments(6, false, XzCheckType.Crc32, XzFilterType.Arm64, 65536, 0, Length, false, "eacc3332f40ab09e")]
     [Arguments(1, false, XzCheckType.Sha256, XzFilterType.RiscV, 65536, 0, Length, false, "1c14ab0f6b5b9a18")]
     [Arguments(1, false, XzCheckType.Crc64, XzFilterType.None, 4096, 0, Length, false, "5a3c596db916ec98")]
-    [Arguments(1, false, XzCheckType.Crc64, XzFilterType.None, 100_000, 0, Length, false, "fdf1a062cffeff5f")]
-    [Arguments(6, false, XzCheckType.Crc64, XzFilterType.None, 300_000, 0, Length, false, "11b4e4dd30a9b9a7")]
-    [Arguments(0, false, XzCheckType.Crc64, XzFilterType.None, 0, 0, 5 * (1 << 19) + 1234, false, "cda0df7789cdb419")]
+    [Arguments(1, false, XzCheckType.Crc64, XzFilterType.None, 100_000, 0, Length, false, "97f1c4f1d111aa6e")]
+    [Arguments(6, false, XzCheckType.Crc64, XzFilterType.None, 300_000, 0, Length, false, "6548d8aaae78b701")]
+    [Arguments(0, false, XzCheckType.Crc64, XzFilterType.None, 0, 0, 5 * (1 << 19) + 1234, false, "3803d54fd4f9aa58")]
     [Arguments(1, false, XzCheckType.Crc64, XzFilterType.None, 65536, 1 << 20, Length, false, "d502d0b6d7820ca9")]
-    [Arguments(6, false, XzCheckType.Crc64, XzFilterType.None, 65536, 4096, Length, false, "3aee7f4791541dd9")]
+    [Arguments(6, false, XzCheckType.Crc64, XzFilterType.None, 65536, 4096, Length, false, "9f2f1ee777fc1be1")]
     [Arguments(1, false, XzCheckType.Crc64, XzFilterType.None, 65536, 0, Length, true, "d46a4c8108b0955e")]
     [Arguments(6, false, XzCheckType.Sha256, XzFilterType.X86, 65536, 0, Length, true, "2b62faae7e5f5ce2")]
     public async Task Output_IsPinned(int preset, bool extreme, XzCheckType check,

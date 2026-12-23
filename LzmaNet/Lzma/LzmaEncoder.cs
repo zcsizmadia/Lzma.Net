@@ -150,6 +150,121 @@ internal sealed class LzmaEncoder : IDisposable
         _matchFinder.Reset();
     }
 
+    // ---- LZMA2 chunks ----
+
+    /// <summary>Largest LZMA2 chunk: 21 bits of uncompressed size, 16 of compressed size.</summary>
+    internal const int Lzma2MaxUncompressed = 1 << 21;
+    internal const int Lzma2MaxCompressed = 1 << 16;
+
+    // Where a chunk ends short of Lzma2MaxCompressed, so that what is encoded after the
+    // check still fits. The fast parser checks every symbol, but encodes one more when a
+    // lookahead is pending. The optimal parser checks once per parse window: at most
+    // kNumOpts - 1 literals of 9 bits, each at most 6.05 bits of output (the least likely
+    // bit has probability 31/2048), or 6.9 KiB.
+    private const int kFastChunkStop = Lzma2MaxCompressed - 1024;
+    private const int kOptimalChunkStop = Lzma2MaxCompressed - 8192;
+
+    private bool _lzma2Chunk;    // end the chunk before its output passes Lzma2MaxCompressed
+    private int _chunkConsumed;
+
+    // Input the hash-chain finder is still to be fed, block[_fed.._feedEnd]. It is appended
+    // in kFeedSize pieces as the parser approaches, because the finder's window slides only
+    // on append and would otherwise grow by a whole chunk. kFeedAhead leaves every search
+    // its full length, and is within the slack SlidingWindowMatchFinder's buffer has
+    // besides kFeedSize.
+    private int _fed, _feedEnd;
+    private const int kFeedSize = 1 << 16;
+    private const int kFeedAhead = 4096;
+
+    /// <summary>
+    /// Starts a block for <see cref="EncodeLzma2Chunk"/>, with state and dictionary reset.
+    /// </summary>
+    public void BeginLzma2Block(ReadOnlySpan<byte> block)
+    {
+        ResetState();
+        ResetDictionary();
+        // The binary-tree finder REQUIRES the whole block up front: its early subtree
+        // adoption assumes the length limit never grows for later insertions, which
+        // feeding in pieces would violate at the end of every piece (corrupting the tree).
+        if (_props.UseBinaryTree)
+        {
+            Append(block);
+        }
+        else
+        {
+            _fed = 0;
+            _feedEnd = block.Length;
+        }
+    }
+
+    /// <summary>
+    /// Encodes the block's next LZMA2 chunk: up to <see cref="Lzma2MaxUncompressed"/> input
+    /// bytes, or as many as fit in <see cref="Lzma2MaxCompressed"/> bytes of output. Like
+    /// liblzma, this lets compressible data use few chunks, each of which costs a header and
+    /// a range coder flush, and ends every match. The dictionary, probabilities and rep
+    /// distances carry over from the previous chunk.
+    /// </summary>
+    /// <param name="block">The block passed to <see cref="BeginLzma2Block"/>.</param>
+    /// <param name="chunkStart">Where the chunk starts: the end of the previous one.</param>
+    /// <param name="output">Receives the LZMA data (a fresh range coder per chunk).</param>
+    /// <param name="consumed">Input bytes the chunk covers.</param>
+    /// <returns>Bytes written to <paramref name="output"/>, or -1 when the data expands:
+    /// the caller must store the <paramref name="consumed"/> bytes (then at most 64 KiB)
+    /// uncompressed and reset the state before the next chunk.</returns>
+    public long EncodeLzma2Chunk(ReadOnlySpan<byte> block, int chunkStart, Stream output, out int consumed)
+    {
+        _lzma2Chunk = true;
+        try
+        {
+            long written = EncodeChunk(block, chunkStart,
+                Math.Min(block.Length - chunkStart, Lzma2MaxUncompressed), output);
+            consumed = _chunkConsumed;
+            return written;
+        }
+        finally
+        {
+            _lzma2Chunk = false;
+        }
+    }
+
+    /// <summary>The match finder's window buffer, in bytes. Exposed for tests.</summary>
+    internal int MatchFinderBufferLength => ((SlidingWindowMatchFinder)_matchFinder).BufferLength;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void FeedAhead(ReadOnlySpan<byte> block)
+    {
+        if (_fed < _feedEnd && _matchFinder.Available < kFeedAhead)
+            Feed(block);
+    }
+
+    private void Feed(ReadOnlySpan<byte> block)
+    {
+        int n = Math.Min(kFeedSize, _feedEnd - _fed);
+        Append(block.Slice(_fed, n));
+        _fed += n;
+    }
+
+    /// <summary>
+    /// Gives up on an LZMA2 chunk whose output is not smaller than its input, moving the
+    /// finder past the 64 KiB (or less, at the end) that the caller then stores.
+    /// </summary>
+    private long AbandonChunk(ReadOnlySpan<byte> block, int pos, int chunkStart, int chunkEnd)
+    {
+        int end = Math.Min(chunkEnd, chunkStart + (1 << 16));
+        while (pos < end)
+        {
+            FeedAhead(block);
+            // Leave the last few fed positions for after the next feed: the finder cannot
+            // hash a position without the bytes that follow it.
+            int available = _matchFinder.Available;
+            int step = Math.Min(end - pos, available >= kFeedAhead ? available - kFeedAhead + 1 : available);
+            _matchFinder.Skip(step);
+            pos += step;
+        }
+        _chunkConsumed = end - chunkStart;
+        return -1;
+    }
+
     /// <summary>
     /// Appends data to the match-finder window without encoding it yet.
     /// </summary>
@@ -174,28 +289,22 @@ internal sealed class LzmaEncoder : IDisposable
     }
 
     /// <summary>
-    /// Encodes one LZMA2 chunk of a larger block. The dictionary (match finder),
-    /// probability models, and rep distances carry over from previous chunks, so
-    /// matches may reference data from earlier chunks in the same block.
-    /// The chunk's data must already have been supplied via <see cref="Append"/>.
+    /// Encodes a range of a block. The dictionary (match finder), probability models,
+    /// and rep distances carry over from previous calls. The data must already have
+    /// been supplied via <see cref="Append"/> or <see cref="BeginLzma2Block"/>.
     /// </summary>
     /// <param name="block">The full block being encoded (for look-back reads).</param>
     /// <param name="chunkStart">Position in <paramref name="block"/> where this chunk starts.</param>
     /// <param name="chunkLen">Number of bytes to encode.</param>
     /// <param name="output">Stream to write compressed LZMA data to (fresh range coder per chunk).</param>
-    /// <param name="sizeLimit">Abort once this many compressed bytes have been produced
-    /// (the caller will store the chunk uncompressed instead). The encoder's probability
-    /// state is garbage after an abort — the caller must reset state before the next
-    /// chunk, which LZMA2 requires after an uncompressed chunk anyway.</param>
-    /// <returns>Number of bytes written to output, or -1 if <paramref name="sizeLimit"/>
-    /// was exceeded (partial output was written and must be discarded).</returns>
-    public long EncodeChunk(ReadOnlySpan<byte> block, int chunkStart, int chunkLen, Stream output,
-                            long sizeLimit = long.MaxValue)
+    /// <returns>Number of bytes written to output, or -1 for an LZMA2 chunk that expands
+    /// (see <see cref="EncodeLzma2Chunk"/>; the partial output must be discarded).</returns>
+    private long EncodeChunk(ReadOnlySpan<byte> block, int chunkStart, int chunkLen, Stream output)
     {
         var rc = new RangeEncoder(output);
         return _props.OptimalParse
-            ? EncodeChunkOptimal(block, chunkStart, chunkLen, rc, sizeLimit)
-            : EncodeChunkFast(block, chunkStart, chunkLen, rc, sizeLimit);
+            ? EncodeChunkOptimal(block, chunkStart, chunkLen, rc)
+            : EncodeChunkFast(block, chunkStart, chunkLen, rc);
     }
 
     // ---- Output-size-limited encoding (MicroLZMA) ----
@@ -245,8 +354,8 @@ internal sealed class LzmaEncoder : IDisposable
         try
         {
             long written = _props.OptimalParse
-                ? EncodeChunkOptimal(input, 0, input.Length, rc, long.MaxValue)
-                : EncodeChunkFast(input, 0, input.Length, rc, long.MaxValue);
+                ? EncodeChunkOptimal(input, 0, input.Length, rc)
+                : EncodeChunkFast(input, 0, input.Length, rc);
             consumed = _outLimitHit ? _outCheckpointPos : input.Length;
             return (int)written;
         }
@@ -303,11 +412,11 @@ internal sealed class LzmaEncoder : IDisposable
     /// Otherwise the finder sits at <c>pos</c> without having searched it.
     /// </remarks>
     private long EncodeChunkFast(ReadOnlySpan<byte> block, int chunkStart, int chunkLen,
-                                 RangeEncoder rc, long sizeLimit)
+                                 RangeEncoder rc)
     {
         int pos = chunkStart;
         int chunkEnd = chunkStart + chunkLen;
-        bool limited = sizeLimit != long.MaxValue;
+        long chunkStop = _lzma2Chunk ? kFastChunkStop : long.MaxValue;
         int niceLen = Math.Min(_props.NiceLength, LzmaConstants.kMatchMaxLen);
 
         _fastNextDist ??= new int[_matchDistances.Length];
@@ -324,11 +433,16 @@ internal sealed class LzmaEncoder : IDisposable
             if (OutLimitReached(rc, pos))
                 break;
 
-            if (ShouldAbandonChunk(rc.BytesWritten, sizeLimit, limited, pos, chunkStart))
-            {
-                _matchFinder.Skip(chunkEnd - pos);
-                return -1;
-            }
+            // At the stop, a pending lookahead must be used up first: its position is
+            // already in the finder. No new one starts then (see below).
+            bool stopping = rc.BytesWritten >= chunkStop;
+            if (stopping && !readAhead)
+                break;
+
+            if (ShouldAbandonChunk(rc.BytesWritten, pos, chunkStart))
+                return AbandonChunk(block, pos, chunkStart, chunkEnd);
+
+            FeedAhead(block);
 
             int posState = pos & _posMask;
             // A symbol must not cross the chunk boundary (liblzma's buf_avail).
@@ -417,6 +531,14 @@ internal sealed class LzmaEncoder : IDisposable
                 continue;
             }
 
+            if (stopping)
+            {
+                EmitMatch(rc, backMain, lenMain, posState);
+                _matchFinder.Skip(lenMain);
+                pos += lenMain;
+                continue;
+            }
+
             // Look one position ahead; a clearly better match there means a
             // literal now (its matches carry over to the next iteration).
             _matchFinder.MovePos();
@@ -468,6 +590,7 @@ internal sealed class LzmaEncoder : IDisposable
         }
 
         OutLimitReached(rc, pos); // the last symbol must fit too
+        _chunkConsumed = pos - chunkStart;
         rc.FlushData();
         return rc.BytesWritten;
     }
@@ -530,14 +653,13 @@ internal sealed class LzmaEncoder : IDisposable
     }
 
     /// <summary>
-    /// Whether the chunk should be abandoned as incompressible: the size limit is
-    /// reached, or output has caught up with input after a warm-up window. The
-    /// caller stores the chunk uncompressed instead, so the dictionary must still
-    /// be fed past the abandoned region.
+    /// Whether an LZMA2 chunk should be abandoned as incompressible: output has caught up
+    /// with input after a warm-up window. This happens in a chunk's first 64 KiB or not at
+    /// all, since the chunk ends before it has 64 KiB of output.
     /// </summary>
-    private bool ShouldAbandonChunk(long produced, long sizeLimit, bool limited, int pos, int chunkStart)
-        => produced >= sizeLimit
-           || (limited && produced >= pos - chunkStart && pos - chunkStart >= 16384);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool ShouldAbandonChunk(long produced, int pos, int chunkStart)
+        => produced >= 16384 && _lzma2Chunk && produced >= pos - chunkStart;
 
     /// <summary>
     /// Emits the byte at <paramref name="pos"/> as a literal and advances one
@@ -954,11 +1076,11 @@ internal sealed class LzmaEncoder : IDisposable
     }
 
     private long EncodeChunkOptimal(ReadOnlySpan<byte> block, int chunkStart, int chunkLen,
-                                    RangeEncoder rc, long sizeLimit)
+                                    RangeEncoder rc)
     {
         int pos = chunkStart;
         int chunkEnd = chunkStart + chunkLen;
-        bool limited = sizeLimit != long.MaxValue;
+        long chunkStop = _lzma2Chunk ? kOptimalChunkStop : long.MaxValue;
         int niceLen = Math.Min(_props.NiceLength, LzmaConstants.kMatchMaxLen);
         EnsureOptBuffers();
         var opt = _opt!;
@@ -971,11 +1093,14 @@ internal sealed class LzmaEncoder : IDisposable
             if (OutLimitReached(rc, pos))
                 break;
 
-            if (ShouldAbandonChunk(rc.BytesWritten, sizeLimit, limited, pos, chunkStart))
-            {
-                _matchFinder.Skip(chunkEnd - pos);
-                return -1;
-            }
+            if (rc.BytesWritten >= chunkStop)
+                break;
+
+            if (ShouldAbandonChunk(rc.BytesWritten, pos, chunkStart))
+                return AbandonChunk(block, pos, chunkStart, chunkEnd);
+
+            // Normally the binary tree, which has the whole block; a no-op then.
+            FeedAhead(block);
 
             int posState = pos & _posMask;
 
@@ -1104,6 +1229,7 @@ internal sealed class LzmaEncoder : IDisposable
         }
 
         OutLimitReached(rc, pos); // the last symbol must fit too
+        _chunkConsumed = pos - chunkStart;
         rc.FlushData();
         return rc.BytesWritten;
     }
