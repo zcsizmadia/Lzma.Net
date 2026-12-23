@@ -15,7 +15,6 @@ namespace LzmaNet.Lzma2;
 internal sealed class Lzma2Encoder : IDisposable
 {
     private readonly LzmaEncoderProperties _props;
-    private readonly int _chunkSize;
     private readonly LzmaEncoder _encoder;
 
     /// <summary>
@@ -23,19 +22,15 @@ internal sealed class Lzma2Encoder : IDisposable
     /// </summary>
     public byte DictionarySizeByte { get; }
 
+    /// <inheritdoc cref="LzmaEncoder.MatchFinderBufferLength"/>
+    internal int MatchFinderBufferLength => _encoder.MatchFinderBufferLength;
+
     /// <summary>
     /// Creates a new LZMA2 encoder with the given properties.
     /// </summary>
     public Lzma2Encoder(LzmaEncoderProperties props)
     {
         _props = props;
-        // LZMA2 compressed size field is 16 bits (max 65536 bytes).
-        // LZMA2 uncompressed size field is 21 bits (max 2 MiB).
-        // Limit uncompressed chunk size to avoid overflowing the 16-bit
-        // compressed size field. LZMA worst-case expansion is ~input + input/64,
-        // so capping uncompressed at 64 KB keeps compressed safely under 64 KB.
-        _chunkSize = Math.Min(1 << 16, Math.Min(1 << 21, props.DictionarySize * 2));
-        if (_chunkSize < 4096) _chunkSize = 4096;
         DictionarySizeByte = EncodeDictSize(props.DictionarySize);
         // Rents the match-finder tables on the constructing thread, not the first Encode's:
         // XzCompressStream builds encoders on the caller's thread and returns one encoder's
@@ -48,7 +43,8 @@ internal sealed class Lzma2Encoder : IDisposable
     /// The dictionary carries across chunks (like xz): the first chunk performs a
     /// full reset (0xE0 / 0x01) and later chunks continue with control 0x80, so
     /// matches can reference data up to a full dictionary behind the current
-    /// position instead of being limited to one 64 KB chunk.
+    /// position. A chunk holds up to 2 MiB of input or 64 KiB of output, whichever
+    /// comes first (see <see cref="LzmaEncoder.EncodeLzma2Chunk"/>).
     /// </summary>
     /// <param name="input">Uncompressed data.</param>
     /// <param name="output">Stream to write LZMA2 data to.</param>
@@ -59,25 +55,9 @@ internal sealed class Lzma2Encoder : IDisposable
         int remaining = input.Length;
 
         // Reuse a single MemoryStream across chunks to avoid per-chunk allocation
-        using var compressedStream = new MemoryStream(_chunkSize);
+        using var compressedStream = new MemoryStream(LzmaEncoder.Lzma2MaxCompressed);
 
-        _encoder.ResetState();
-        _encoder.ResetDictionary();
-
-        // The binary-tree finder REQUIRES the whole block up front: its early
-        // subtree adoption assumes the length limit never grows for later
-        // insertions, which per-chunk feeding would violate at every chunk tail
-        // (corrupting the tree). Symbol lengths are still capped at chunk
-        // boundaries by the encoder itself.
-        //
-        // The hash chain has no such constraint, and feeding it the whole block
-        // defeats its window slide: the slide only runs from SetInput, so a
-        // single up-front call leaves the buffer grown to the full block instead
-        // of settling at window + cyclic. That costs a second copy of every
-        // in-flight block once blocks are much larger than the dictionary.
-        bool feedWholeBlock = _props.UseBinaryTree;
-        if (feedWholeBlock)
-            _encoder.Append(span);
+        _encoder.BeginLzma2Block(span);
 
         bool firstChunk = true;      // block start: dictionary reset must be signaled
         bool propsSent = false;      // properties byte sent in this block yet?
@@ -85,20 +65,18 @@ internal sealed class Lzma2Encoder : IDisposable
 
         while (remaining > 0)
         {
-            int thisChunk = Math.Min(remaining, _chunkSize);
-
-            if (!feedWholeBlock)
-                _encoder.Append(span.Slice(pos, thisChunk));
-
             if (needStateReset)
                 _encoder.ResetState();
 
             compressedStream.SetLength(0);
-            long written = _encoder.EncodeChunk(span, pos, thisChunk, compressedStream,
-                sizeLimit: thisChunk);
+            long written = _encoder.EncodeLzma2Chunk(span, pos, compressedStream, out int thisChunk);
             int compressedLen = (int)compressedStream.Length;
+            // Never happens (see the chunk stops in LzmaEncoder), but the header would silently
+            // store a truncated size and the file would be corrupt.
+            if (written > LzmaEncoder.Lzma2MaxCompressed)
+                throw new InvalidOperationException("An LZMA2 chunk exceeded 64 KiB of compressed data.");
 
-            if (written >= 0 && compressedLen < thisChunk && compressedLen <= 65536)
+            if (written >= 0 && compressedLen < thisChunk)
             {
                 // LZMA chunk. Reset bits: 3 = dict+state+props (block start),
                 // 2 = state+props, 1 = state only, 0 = continuation.
