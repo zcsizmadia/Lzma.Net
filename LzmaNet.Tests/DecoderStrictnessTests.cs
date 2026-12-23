@@ -386,7 +386,7 @@ public class BcjStartOffsetTests
     public async Task XzDecompressStream_MisalignedPowerPcStartOffset_Throws()
     {
         using var xz = new XzDecompressStream(new MemoryStream(BadPowerPcStartOffsetXz));
-        await Assert.That(() => xz.CopyTo(Stream.Null)).ThrowsExactly<LzmaDataErrorException>()
+        await Assert.That(() => xz.CopyTo(Stream.Null)).ThrowsExactly<LzmaException>()
             .WithMessageMatching("*start offset*");
     }
 
@@ -410,7 +410,7 @@ public class BcjStartOffsetTests
         {
             BinaryPrimitives.WriteUInt32LittleEndian(props, alignment * 5 + alignment / 2);
             await Assert.That(() => FilterFactory.GetStartPosition(filterId, props))
-                .ThrowsExactly<LzmaDataErrorException>();
+                .ThrowsExactly<LzmaException>();
         }
     }
 }

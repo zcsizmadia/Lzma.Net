@@ -206,6 +206,28 @@ public class StreamingFilterTests
         }).ThrowsExactly<LzmaDataErrorException>();
     }
 
+    [Test]
+    [Arguments(1, 1L << 28)] // decoded whole, from the stream
+    [Arguments(4, 1L << 28)] // decoded whole, after buffering the compressed block
+    [Arguments(1, 100L)]     // streamed
+    [Arguments(4, 100L)]
+    public async Task MisalignedStartOffset_IsRejectedBeforeTheBlocksDataIsRead(int threads, long threshold)
+    {
+        byte[] data = new byte[1 << 20];
+        byte[] xz = StoredChunksXz(data, data, [(0x05, Le32(21))]); // PowerPC: a multiple of 4
+        foreach (bool async in new[] { false, true })
+        {
+            var source = new MemoryStream(xz);
+            using var dec = new XzDecompressStream(source,
+                new XzDecompressOptions { Threads = threads, StreamingThreshold = threshold });
+            if (async)
+                await Assert.That(async () => await dec.ReadAsync(new byte[1])).ThrowsExactly<LzmaException>();
+            else
+                await Assert.That(() => dec.Read(new byte[1], 0, 1)).ThrowsExactly<LzmaException>();
+            await Assert.That(source.Position).IsLessThan(100); // stream header and block header
+        }
+    }
+
     private static byte[] Le32(uint value)
     {
         byte[] bytes = new byte[4];

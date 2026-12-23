@@ -136,6 +136,9 @@ internal static class XzBlock
                 // LZMA2 is only valid as the last filter (liblzma's lzma_validate_chain).
                 if (id == XzConstants.FilterIdLzma2)
                     throw new LzmaDataErrorException("LZMA2 must be the last filter in an XZ block.");
+                // Validates the start offset now, before any of the block's data is read:
+                // a multi-threaded or streamed read may buffer the whole body first.
+                FilterFactory.GetStartPosition(id, props);
                 filters[f] = (id, props);
             }
         }

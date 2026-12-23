@@ -10,7 +10,8 @@ namespace LzmaNet;
 /// dictionary is too large for the streaming window; a .lzma payload, output or
 /// compression input (<see cref="LzmaAloneCompressStream.MaxInputSize"/>), or an
 /// <see cref="XzCompressor.Decompress(ReadOnlySpan{byte})"/> result, that does not fit
-/// in one array; or an unsupported filter.
+/// in one array; or an unsupported filter
+/// or filter option.
 /// Raising <see cref="XzDecompressOptions.MaxOutputSize"/> does not help there.
 /// Exceeding that configured limit throws <see cref="LzmaMemoryLimitException"/> instead.
 /// </remarks>
