@@ -21,22 +21,27 @@ Percentages are relative to the xz CLI at the same thread count.
 
 | Implementation | Config | MB/s | % of xz | Ratio | Size | Alloc |
 |---|---|---:|---:|---:|---:|---:|
-| **LzmaNet** | 1T defaults | 2.9 | 85% | 23.5% | 49,873,480 | 635 MB |
-| **LzmaNet** | 64T defaults | 18.8 | 86% | 23.5% | 49,873,480 | 667 MB |
+| **LzmaNet** | 1T defaults | 3.0 | 88% | 23.5% | 49,836,212 | 196 MB |
+| **LzmaNet** | 64T defaults | 19.5 | 89% | 23.5% | 49,836,212 | 1,916 MB |
 | xz CLI — *baseline* | 1T defaults | 3.4 | 100% | 23.2% | 49,211,276 | n/a |
-| xz CLI — *baseline* | 64T defaults | 21.9 | 100% | 23.4% | 49,495,408 | n/a |
+| xz CLI — *baseline* | 64T defaults | 22.0 | 100% | 23.4% | 49,495,408 | n/a |
 
 LzmaNet's 1- and 64-thread outputs are byte-identical: blocks are encoded
 deterministically and independently, so only the degree of parallelism differs.
+
+The 64-thread Alloc figure is for a repeated compression in one process. A stream
+hands one encoder's match-finder tables back to the shared pool and leaves the
+others to the GC, so nothing large stays resident after it, but each
+multi-threaded stream allocates its other encoders again.
 
 ### Decompression (shared xz-produced references)
 
 | Implementation | Config | 24 MiB blocks MB/s | % of xz | 1 MiB blocks MB/s | % of xz |
 |---|---|---:|---:|---:|---:|
-| **LzmaNet** | 1T | 106.8 | 80% | 95.4 | 79% |
-| **LzmaNet** | 64T | 621.6 | 107% | **1,483.6** | **110%** |
-| xz CLI — *baseline* | 1T | 133.6 | 100% | 120.6 | 100% |
-| xz CLI — *baseline* | 64T | 580.5 | 100% | 1,349.3 | 100% |
+| **LzmaNet** | 1T | 105.7 | 79% | 94.6 | 79% |
+| **LzmaNet** | 64T | 613.4 | 99% | **1,864.1** | **137%** |
+| xz CLI — *baseline* | 1T | 133.5 | 100% | 120.5 | 100% |
+| xz CLI — *baseline* | 64T | 621.2 | 100% | 1,360.0 | 100% |
 
 ## Synthetic 16 MB — patterns + random bytes
 
@@ -44,12 +49,12 @@ deterministically and independently, so only the degree of parallelism differs.
 
 | Implementation | Config | MB/s | % of xz | Ratio | Size | Alloc |
 |---|---|---:|---:|---:|---:|---:|
-| **LzmaNet** | 1T defaults | 13.2 | 121% | 22.9% | 3,846,384 | 49 MB |
-| **LzmaNet** | 64T defaults | 13.4 | 123% | 22.9% | 3,846,384 | 60 MB |
-| **LzmaNet** | 64T BlockSize=1MiB | 117.8 | 165% | 22.6% | 3,797,780 | 82 MB |
-| xz CLI — *baseline* | 1T defaults | 10.9 | 100% | 22.9% | 3,843,916 | n/a |
-| xz CLI — *baseline* | 64T defaults | 10.9 | 100% | 22.9% | 3,843,924 | n/a |
-| xz CLI — *baseline* | 64T --block-size=1MiB | 71.5 | 100% | 22.6% | 3,792,704 | n/a |
+| **LzmaNet** | 1T defaults | 13.3 | 120% | 22.9% | 3,844,660 | 41 MB |
+| **LzmaNet** | 64T defaults | 13.2 | 117% | 22.9% | 3,844,660 | 57 MB |
+| **LzmaNet** | 64T BlockSize=1MiB | 130.7 | 168% | 22.6% | 3,796,164 | 312 MB |
+| xz CLI — *baseline* | 1T defaults | 11.1 | 100% | 22.9% | 3,843,916 | n/a |
+| xz CLI — *baseline* | 64T defaults | 11.3 | 100% | 22.9% | 3,843,924 | n/a |
+| xz CLI — *baseline* | 64T --block-size=1MiB | 78.0 | 100% | 22.6% | 3,792,704 | n/a |
 
 Neither implementation parallelizes 16 MB at default block sizes (a single block has
 nothing to split); with matched 1 MiB blocks both scale.
@@ -58,10 +63,10 @@ nothing to split); with matched 1 MiB blocks both scale.
 
 | Implementation | Config | 24 MiB blocks MB/s | % of xz | 1 MiB blocks MB/s | % of xz |
 |---|---|---:|---:|---:|---:|
-| **LzmaNet** | 1T | 132.9 | 85% | 134.6 | 81% |
-| **LzmaNet** | 64T | 124.3 | 82% | 1,038.8 | 117% |
-| xz CLI — *baseline* | 1T | 156.6 | 100% | 166.4 | 100% |
-| xz CLI — *baseline* | 64T | 151.4 | 100% | 888.9 | 100% |
+| **LzmaNet** | 1T | 132.5 | 83% | 132.8 | 78% |
+| **LzmaNet** | 64T | 121.8 | 80% | 1,325.1 | 147% |
+| xz CLI — *baseline* | 1T | 158.9 | 100% | 169.3 | 100% |
+| xz CLI — *baseline* | 64T | 152.7 | 100% | 899.2 | 100% |
 
 ## Incompressible 32 MB — random bytes
 
@@ -69,22 +74,24 @@ nothing to split); with matched 1 MiB blocks both scale.
 
 | Implementation | Config | MB/s | % of xz | Ratio | Alloc |
 |---|---|---:|---:|---:|---:|
-| **LzmaNet** | 1T defaults | 8.6 | 269% | 100.0% | 308 MB |
-| **LzmaNet** | 64T defaults | 16.1 | 374% | 100.0% | 407 MB |
+| **LzmaNet** | 1T defaults | 8.4 | 263% | 100.0% | 212 MB |
+| **LzmaNet** | 64T defaults | 16.7 | 398% | 100.0% | 391 MB |
 | xz CLI — *baseline* | 1T defaults | 3.2 | 100% | 100.0% | n/a |
-| xz CLI — *baseline* | 64T defaults | 4.3 | 100% | 100.0% | n/a |
+| xz CLI — *baseline* | 64T defaults | 4.2 | 100% | 100.0% | n/a |
 
 ### Decompression (shared xz-produced references)
 
 | Implementation | Config | 24 MiB blocks MB/s | % of xz | 1 MiB blocks MB/s | % of xz |
 |---|---|---:|---:|---:|---:|
-| **LzmaNet** | 1T | 5,432.0 | 545% | 7,079.5 | 587% |
-| **LzmaNet** | 64T | 2,403.9 | 441% | 2,359.8 | 305% |
-| xz CLI — *baseline* | 1T | 996.5 | 100% | 1,207.0 | 100% |
-| xz CLI — *baseline* | 64T | 545.7 | 100% | 772.9 | 100% |
+| **LzmaNet** | 1T | 5,097.2 | 525% | 7,102.3 | 607% |
+| **LzmaNet** | 64T | 979.6 | 177% | 1,886.4 | 272% |
+| xz CLI — *baseline* | 1T | 971.5 | 100% | 1,170.5 | 100% |
+| xz CLI — *baseline* | 64T | 552.5 | 100% | 694.4 | 100% |
 
 Incompressible data is stored in uncompressed LZMA2 chunks, so decoding is close
 to a memory copy for the in-process library; the xz CLI is bounded by pipe I/O.
+The 64-thread LzmaNet figures vary up to 2.5× between benchmark runs: each decode
+takes only tens of milliseconds, and the first few in a process are slower.
 
 ## Every preset — Silesia, 1 thread
 
@@ -96,19 +103,19 @@ same socket.
 
 | Preset | LzmaNet time | LzmaNet size | xz time | xz size | Size vs xz | Speed vs xz |
 |---:|---:|---:|---:|---:|---:|---:|
-| 0 | 11.1 s | 61,421,856 | 9.5 s | 62,587,880 | −1.9% | 85% |
-| 1 | 11.7 s | 59,325,644 | 10.7 s | 58,416,876 | +1.6% | 91% |
-| 2 | 15.9 s | 57,532,272 | 15.2 s | 56,717,256 | +1.4% | 95% |
-| 3 | 23.3 s | 56,382,684 | 22.6 s | 55,754,164 | +1.1% | 97% |
-| 4 | 47.7 s | 52,061,740 | 36.2 s | 52,120,204 | −0.1% | 76% |
-| 5 | 59.9 s | 50,421,956 | 50.1 s | 49,978,320 | +0.9% | 84% |
-| 6 | 68.7 s | 49,873,480 | 58.2 s | 49,211,276 | +1.3% | 85% |
-| 7 | 72.0 s | 49,470,204 | 63.4 s | 48,934,844 | +1.1% | 88% |
-| 8 | 77.9 s | 49,073,412 | 67.4 s | 48,787,284 | +0.6% | 86% |
-| 9 | 80.8 s | 49,028,588 | 68.3 s | 48,755,320 | +0.6% | 84% |
+| 0 | 11.1 s | 61,351,172 | 9.6 s | 62,587,880 | −2.0% | 86% |
+| 1 | 11.4 s | 59,252,836 | 10.6 s | 58,416,876 | +1.4% | 93% |
+| 2 | 15.8 s | 57,471,032 | 15.3 s | 56,717,256 | +1.3% | 97% |
+| 3 | 21.3 s | 56,303,420 | 22.8 s | 55,754,164 | +1.0% | 107% |
+| 4 | 47.7 s | 52,001,172 | 36.1 s | 52,120,204 | −0.2% | 76% |
+| 5 | 58.4 s | 50,365,084 | 51.1 s | 49,978,320 | +0.8% | 87% |
+| 6 | 67.0 s | 49,836,212 | 58.8 s | 49,211,276 | +1.3% | 88% |
+| 7 | 71.3 s | 49,421,616 | 63.2 s | 48,934,844 | +1.0% | 89% |
+| 8 | 76.8 s | 49,025,516 | 66.1 s | 48,787,284 | +0.5% | 86% |
+| 9 | 79.9 s | 48,974,336 | 68.3 s | 48,755,320 | +0.4% | 86% |
 
-Decoding speed does not depend on the preset: LzmaNet decodes every level's
-`xz -N` output at 70–73% of xz's single-threaded speed in this setup.
+Decoding speed relative to xz depends little on the preset: LzmaNet decodes every level's
+`xz -N` output at 68–78% of xz's single-threaded speed in this setup.
 
 ## Silesia corpus — preset 9 (BT4 match finder + optimal parser)
 
@@ -116,13 +123,13 @@ One timed run each (these are slow by design).
 
 | Implementation | Config | MB/s | % of xz | Ratio | Size | Alloc |
 |---|---|---:|---:|---:|---:|---:|
-| **LzmaNet** | preset 9, 1T | 2.5 | 86% | 23.1% | 49,028,588 | 1,379 MB |
-| **LzmaNet** | preset 9, 64T | 2.5 | 83% | 23.1% | 49,028,588 | 1,593 MB |
+| **LzmaNet** | preset 9, 1T | 2.6 | 90% | 23.1% | 48,974,336 | 1,224 MB |
+| **LzmaNet** | preset 9, 64T | 2.6 | 87% | 23.1% | 48,974,336 | 456 MB |
 | xz CLI — *baseline* | -9, 1T | 2.9 | 100% | 23.0% | 48,755,320 | n/a |
 | xz CLI — *baseline* | -9, 64T | 3.0 | 100% | 23.0% | 48,772,064 | n/a |
 
-**Ratio parity**: LzmaNet's preset-9 output is within 0.6% of `xz -9`'s size on
-real-world data, at ~85% of its speed. Preset 9 gains nothing from threads at
+**Ratio parity**: LzmaNet's preset-9 output is within 0.5% of `xz -9`'s size on
+real-world data, at 86–90% of its speed. Preset 9 gains nothing from threads at
 this input size — its default 128 MB blocks leave little to parallelize on
 212 MB (use a smaller `BlockSize` to trade a little ratio for scaling).
 
@@ -144,9 +151,9 @@ against an unchanged ratio.
 
 | Config | MB/s | Size |
 |---|---:|---:|
-| preset 7 | 2.09 | 986,644 |
-| preset 9 | 2.10 | 986,644 |
-| preset 9 `--extreme` | 2.11 | 986,536 |
+| preset 7 | 2.16 | 985,948 |
+| preset 9 | 2.16 | 985,948 |
+| preset 9 `--extreme` | 2.17 | 985,852 |
 
 Length and distance prices are cached per dynamic-programming window (see
 `EnsureLenPrices` and `PriceDistCached`). Nothing is emitted between the
@@ -156,10 +163,10 @@ produce.
 
 ## Key Takeaways
 
-- **Compression ratio**: every preset follows xz's parameters and lands within **−1.9% to +1.6%** of `xz -N`'s output size on Silesia (preset 9: within 0.6%). The default preset 6 compresses Silesia to 23.5% (xz: 23.2%).
-- **Compression speed**: 76–97% of native xz single-threaded on Silesia depending on the preset (85% at the default), 86% at 64 threads. On repetitive data (the 16 MB synthetic scenario) LzmaNet is faster than xz: 121% at the default preset, 165% with matched 1 MiB blocks at 64 threads.
-- **Decompression**: single-threaded, native xz decodes real-world data about 1.25× faster (LzmaNet 79–80% on Silesia). Multi-threaded, LzmaNet is faster: **110% of xz** on 1 MiB-block Silesia (1.5 GB/s; this figure varies ±10% between runs, up to 1.8 GB/s), 107% with xz's default 24 MiB blocks.
-- **Incompressible data**: LzmaNet detects expanding chunks early and stores them raw — 2.7–4× faster than xz to compress, and **multi-GB/s to decompress** in-process (stored blocks decode as memcpy + CLMUL CRC).
+- **Compression ratio**: every preset follows xz's parameters and lands within **−2.0% to +1.4%** of `xz -N`'s output size on Silesia (preset 9: within 0.5%). The default preset 6 compresses Silesia to 23.5% (xz: 23.2%).
+- **Compression speed**: 76–107% of native xz single-threaded on Silesia depending on the preset (88% at the default), 89% at 64 threads. On repetitive data (the 16 MB synthetic scenario) LzmaNet is faster than xz: 120% at the default preset, 168% with matched 1 MiB blocks at 64 threads.
+- **Decompression**: single-threaded, native xz decodes real-world data about 1.25× faster (LzmaNet 79% on Silesia). At 64 threads, LzmaNet is faster on 1 MiB-block Silesia: **137% of xz** (1.9 GB/s; an earlier run measured 1.5 GB/s), and level with xz on its default 24 MiB blocks (99%).
+- **Incompressible data**: LzmaNet detects expanding chunks early and stores them raw — 2.6–4× faster than xz to compress, and **multi-GB/s to decompress** in-process (stored blocks decode as memcpy + CLMUL CRC).
 - **Memory**: the Alloc column shows the throughput trades — parallel modes allocate roughly one block's working set per in-flight encoder, and the BT4 tables of presets 4–9 are large (like xz's).
 - **Interoperability**: every decompression figure above is LzmaNet decoding files produced by the native xz encoder, byte-verified.
 
@@ -182,8 +189,8 @@ The encoder carries the **dictionary across LZMA2 chunks** within a block (like 
 
 | | Slicing-by-8 (table) | CLMUL folding | Speedup |
 |---|---:|---:|---:|
-| CRC32 | 1.50 GB/s | **12.37 GB/s** | 8.2× |
-| CRC64 | 1.36 GB/s | **12.38 GB/s** | 9.1× |
+| CRC32 | 1.62 GB/s | **12.53 GB/s** | 7.7× |
+| CRC64 | 1.69 GB/s | **12.50 GB/s** | 7.4× |
 
 The CRC64 check runs over all uncompressed bytes in both directions, so this
 shows up directly in decompression throughput — most dramatically on

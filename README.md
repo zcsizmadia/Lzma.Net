@@ -21,7 +21,7 @@ A **native C# implementation** of the XZ/LZMA2/LZMA compression format. No nativ
 - **Random access** — `XzSeekableStream` seeks anywhere in the uncompressed data and decodes only the blocks it needs, using the XZ index
 - **BCJ/Delta filters** — encode *and* decode support for x86, ARM, ARM64, ARM-Thumb, PowerPC, SPARC, IA-64, RISC-V, and Delta filters; BCJ dramatically improves ratio on executables (`XzCompressOptions.Filter`)
 - **Decompression-bomb protection** — `XzDecompressOptions.MaxOutputSize` rejects oversized output claims before any allocation happens
-- **Presets 0–9** — matching `xz`'s levels: the same dictionary sizes, match finders and parser settings. Presets 0–3 use xz's fast-mode parser over a hash chain; 4–9 use a BT4 match finder with price-based **optimal parsing**, for output within ~1.6% of `xz`'s size at every level
+- **Presets 0–9** — matching `xz`'s levels: the same dictionary sizes, match finders and parser settings. Presets 0–3 use xz's fast-mode parser over a hash chain; 4–9 use a BT4 match finder with price-based **optimal parsing**, for output at most ~1.4% larger than `xz`'s at every level
 - **Extreme mode** — equivalent to `xz -e`, spends more CPU time for better compression
 - **Legacy `.lzma` format** — `LzmaAloneCompressStream` / `LzmaAloneDecompressStream` for the LZMA-alone format (7-Zip / `xz --format=lzma` compatible, including unknown-size streams)
 - **MicroLZMA** — the headerless LZMA1 frames used by the EROFS file system (liblzma's `lzma_microlzma_encoder` format): `MicroLzmaEncoder` fills a fixed-size output (such as a 4 KiB pcluster) with as much input as fits, and `MicroLzma.Decode` reads frames back, including partial decoding
@@ -40,14 +40,14 @@ Quick summary — [Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?pag
 
 | | Compress | % of xz | Decompress | % of xz | Ratio |
 |---|---:|---:|---:|---:|---:|
-| **LzmaNet** (preset 6, 1 thread) | 2.9 MB/s | 85% | 106.8 MB/s | 80% | 23.5% |
-| **LzmaNet** (preset 6, 64 threads) | 18.8 MB/s | 86% | **1,483.6 MB/s** | **110%** | 23.5% |
-| **LzmaNet** (preset 9, 1 thread) | 2.5 MB/s | 86% | — | — | 23.1% |
-| xz CLI (preset 6, 1 thread) — *baseline* | 3.4 MB/s | 100% | 133.6 MB/s | 100% | 23.2% |
-| xz CLI (preset 6, 64 threads) — *baseline* | 21.9 MB/s | 100% | 1,349.3 MB/s | 100% | 23.4% |
+| **LzmaNet** (preset 6, 1 thread) | 3.0 MB/s | 88% | 105.7 MB/s | 79% | 23.5% |
+| **LzmaNet** (preset 6, 64 threads) | 19.5 MB/s | 89% | **1,864.1 MB/s** | **137%** | 23.5% |
+| **LzmaNet** (preset 9, 1 thread) | 2.6 MB/s | 90% | — | — | 23.1% |
+| xz CLI (preset 6, 1 thread) — *baseline* | 3.4 MB/s | 100% | 133.5 MB/s | 100% | 23.2% |
+| xz CLI (preset 6, 64 threads) — *baseline* | 22.0 MB/s | 100% | 1,360.0 MB/s | 100% | 23.4% |
 | xz CLI (-9, 1 thread) — *baseline* | 2.9 MB/s | 100% | — | — | 23.0% |
 
-Every preset uses xz's own parameters and architecture (fast-mode parser at 0–3, BT4 + price-based optimal parsing at 4–9), and LzmaNet's output stays within about 1.6% of `xz -N`'s size at every level, at 76–97% of xz's single-threaded compression speed (faster than xz on repetitive data). Native xz decodes about 1.25× faster single-threaded; with multiple threads LzmaNet decodes multi-block files faster than xz.
+Every preset uses xz's own parameters and architecture (fast-mode parser at 0–3, BT4 + price-based optimal parsing at 4–9), and LzmaNet's output is at most about 1.4% larger than `xz -N`'s at every level, at 76–107% of xz's single-threaded compression speed (faster than xz on repetitive data). Native xz decodes about 1.25× faster single-threaded; with multiple threads LzmaNet decodes multi-block files faster than xz.
 
 ## Installation
 
