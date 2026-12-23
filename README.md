@@ -52,7 +52,7 @@ Every preset uses xz's own parameters and architecture (fast-mode parser at 0–
 ## Installation
 
 ```shell
-dotnet add package LzmaNet
+dotnet add package Lzma.Net
 ```
 
 ## Quick Start

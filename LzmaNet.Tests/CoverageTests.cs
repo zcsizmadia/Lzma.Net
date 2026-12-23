@@ -1072,19 +1072,27 @@ public class CoverageTests
     // ── LzmaEncoderProperties: extreme mode all presets ──────────────
 
     [Test]
+    [Arguments(0)]
     [Arguments(1)]
     [Arguments(2)]
     [Arguments(3)]
     [Arguments(4)]
     [Arguments(5)]
+    [Arguments(6)]
     [Arguments(7)]
     [Arguments(8)]
+    [Arguments(9)]
     public async Task EncoderProperties_ExtremeMode_AllPresets(int preset)
     {
+        // xz's lzma_lzma_preset with LZMA_PRESET_EXTREME.
         var ext = LzmaEncoderProperties.FromPreset(preset, true);
         ext.Validate();
         await Assert.That(ext.MatchMaxLen).IsEqualTo(LzmaConstants.kMatchMaxLen);
-        await Assert.That(ext.CutValue).IsGreaterThan(0);
+        await Assert.That(ext.UseBinaryTree).IsTrue();
+        await Assert.That(ext.OptimalParse).IsTrue();
+        await Assert.That(ext.NiceLength).IsEqualTo(preset is 3 or 5 ? 192 : 273);
+        await Assert.That(ext.CutValue).IsEqualTo(preset is 3 or 5 ? 112 : 512);
+        await Assert.That(ext.DictionarySize).IsEqualTo(LzmaEncoderProperties.FromPreset(preset).DictionarySize);
     }
 
     [Test]

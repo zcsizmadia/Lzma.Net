@@ -9,17 +9,17 @@ Pure managed C# implementation of the XZ/LZMA2/LZMA compression format, ported f
 ## Build & Test
 
 ```shell
-# Build (all 3 TFMs)
+# Build (net11.0 and both netstandard targets; CI adds net8.0 and net10.0)
 dotnet build -c Release
 
-# Run all tests (all TFMs)
+# Run all tests
 dotnet test -c Release
 
 # Run tests on a single TFM (faster iteration)
 dotnet test -c Release --framework net11.0
 
-# Run benchmarks (not in solution, net11.0 only)
-dotnet run --project bench/LzmaNet.Bench -c Release
+# Run benchmarks (net11.0 only)
+dotnet run --project LzmaNet.Benchmark -c Release
 ```
 
 The SDK is .NET 11. In CI, the tests run across the `net8.0`, `net10.0`, and `net11.0` targets; locally only `net11.0` is built.
@@ -34,7 +34,7 @@ LzmaNet/                          # Main library
   Check/                          # CRC32, CRC64 implementations
   Compatibility/                  # netstandard shims (see Portable targets)
   Filters/                        # BCJ/Delta filters (X86, ARM, ARM64, etc.)
-  LZ/                             # LZ77 match finder (HC4)
+  LZ/                             # LZ77 match finders (HC4 hash chain, BT4 binary tree)
   Lzma/                           # LZMA encoder/decoder
   Lzma2/                          # LZMA2 chunked wrapper
   RangeCoder/                     # Range encoder/decoder
@@ -183,7 +183,7 @@ Fix the missing types and bad overrides, build again, and expect a second wave.
 - For byte array equality, use `.SequenceEqual(expected)).IsTrue()` (not `.IsEqualTo()` which does reference equality)
 
 ### BCJ Filters
-The filters in `src/LzmaNet/Filters/` are ported from liblzma C source. When modifying:
+The filters in `LzmaNet/Filters/` are ported from liblzma C source. When modifying:
 - Preserve algorithmic fidelity to the C originals
 - Watch for C-to-C# pitfalls: `uint` array indexing (needs cast to `int`), bitwise AND as bool (`& mask` needs `!= 0`), signed/unsigned arithmetic differences
 - Filters implement `IBcjFilter` with `Encode`/`Decode` methods
@@ -203,7 +203,7 @@ XzCompressor / XzCompressStream / XzDecompressStream   (public API)
        └─ BCJ/Delta filters   (X86, ARM, ARM64, IA64, PowerPC, SPARC, RISC-V, ARM-Thumb, Delta)
             └─ LZMA2 codec    (chunked wrapper with dictionary resets)
                  └─ LZMA codec   (LZ77 + adaptive range coding)
-                      ├─ HC4 match finder
+                      ├─ HC4 and BT4 match finders
                       ├─ Range encoder / decoder
                       └─ CRC32 / CRC64
 ```
@@ -212,7 +212,7 @@ XzCompressor / XzCompressStream / XzDecompressStream   (public API)
 
 1. **TUnit assertions are async** — always `await Assert.That(...)`, not `Assert.Equal(...)`
 2. **Byte array equality** — use `a.SequenceEqual(b)).IsTrue()`, not `.IsEqualTo()` (reference equality) or `.IsEquivalentTo()` (O(n²) set comparison)
-3. **Multi-TFM builds** — errors may appear in one TFM but not others; always check all three
+3. **Multi-TFM builds** — errors may appear in one TFM but not others; always check all of them (CI builds five)
 4. **ArrayPool returns** — every `Rent()` must have a matching `Return()` in a `finally` block
 5. **OutputWindow.TotalPos is `long`** — supports >2GB single blocks; callers must cast appropriately
 6. **XZ spec compliance** — the decoder handles concatenated streams, validates backward size, and cross-validates index records against decoded blocks

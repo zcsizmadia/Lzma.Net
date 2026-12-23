@@ -98,25 +98,16 @@ internal sealed class LzmaEncoderProperties
             props.CutValue = 16 + props.NiceLength / 2;
         }
 
-        // Extreme mode: significantly increase search depth for better compression
-        // at the cost of more CPU time, matching xz --extreme behavior.
+        // Extreme mode, as xz -e (lzma_lzma_preset with LZMA_PRESET_EXTREME): the
+        // binary-tree match finder and optimal parsing at every level, with nice_len
+        // 192 and the automatic depth at levels 3 and 5, and 273 and depth 512 elsewhere.
         if (extreme)
         {
-            props.CutValue = level switch
-            {
-                0 or 1 => 32,
-                2 or 3 => 64,
-                4 or 5 => 128,
-                6 or 7 => 256,
-                8 or 9 => 512,
-                _ => 128
-            };
-            // Also use maximum match length and lookahead, the binary-tree
-            // match finder, and optimal parsing at all levels
-            props.MatchMaxLen = LzmaConstants.kMatchMaxLen;
-            props.NiceLength = LzmaConstants.kMatchMaxLen;
             props.UseBinaryTree = true;
             props.OptimalParse = true;
+            bool lighter = level is 3 or 5;
+            props.NiceLength = lighter ? 192 : LzmaConstants.kMatchMaxLen;
+            props.CutValue = lighter ? 16 + props.NiceLength / 2 : 512;
         }
 
         // Standard lc/lp/pb
