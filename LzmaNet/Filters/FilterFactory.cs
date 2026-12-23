@@ -43,12 +43,13 @@ internal static class FilterFactory
             throw new LzmaDataErrorException($"Invalid BCJ filter properties size: {properties.Length}.");
 
         // Like liblzma (simple_coder.c), reject a start offset that isn't a
-        // multiple of the filter's instruction alignment.
+        // multiple of the filter's instruction alignment. It calls that an options error,
+        // not corrupt data.
         uint startPosition = BinaryPrimitives.ReadUInt32LittleEndian(properties);
         uint alignment = GetAlignment(filterId);
         if ((startPosition & (alignment - 1)) != 0)
-            throw new LzmaDataErrorException(
-                $"BCJ filter start offset {startPosition} is not a multiple of {alignment}.");
+            throw new LzmaException(
+                $"Unsupported XZ filter options: BCJ filter start offset {startPosition} is not a multiple of {alignment}.");
 
         return startPosition;
     }
@@ -59,6 +60,7 @@ internal static class FilterFactory
     /// </summary>
     private static uint GetAlignment(ulong filterId) => filterId switch
     {
+        XzConstants.FilterIdX86 => 1,
         XzConstants.FilterIdPowerPc => 4,
         XzConstants.FilterIdIa64 => 16,
         XzConstants.FilterIdArm => 4,
@@ -66,7 +68,7 @@ internal static class FilterFactory
         XzConstants.FilterIdSparc => 4,
         XzConstants.FilterIdArm64 => 4,
         XzConstants.FilterIdRiscV => 2,
-        _ => 1, // x86
+        _ => throw new LzmaException($"Unsupported XZ filter: 0x{filterId:X}."),
     };
 
     /// <summary>
