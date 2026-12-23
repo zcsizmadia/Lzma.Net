@@ -35,8 +35,8 @@ jobs:
             rid: linux-musl-arm64
             container: alpine:latest
 
-          - os: macos-latest      # macOS x64
-            rid: osx-x64
+          - os: macos-latest      # macOS ARM64
+            rid: osx-arm64
 
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }} # If evaluates to 'null' for they run on the host
