@@ -131,11 +131,5 @@ public static class MicroLzma
     /// at least 4096, rounded up to a multiple of 16 (<c>lz_decoder.c</c>).
     /// </summary>
     internal static int EffectiveDictionarySize(int dictionarySize)
-    {
-        if (dictionarySize < 4096)
-            return 4096;
-        if (dictionarySize > int.MaxValue - 15)
-            return int.MaxValue;
-        return (dictionarySize + 15) & ~15;
-    }
+        => LzmaDecoder.DistanceLimit((uint)Math.Max(dictionarySize, 0));
 }

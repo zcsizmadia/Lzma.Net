@@ -69,14 +69,21 @@ internal sealed class LzmaDecoder
     /// <summary>
     /// Largest match distance accepted, in bytes: a match reaching further back is a
     /// data error, as in liblzma's <c>dict_is_distance_valid</c>. Defaults to
-    /// unlimited, where only the decoded window bounds the distance. Set by MicroLZMA
-    /// decoding, whose dictionary size is given by the caller rather than a header.
+    /// unlimited, where only the decoded window bounds the distance. Every container's
+    /// decoder sets it, from <see cref="DistanceLimit"/> of the declared dictionary size.
     /// </summary>
     public int DictionarySizeLimit
     {
         get => _distanceLimit;
         set => _distanceLimit = value;
     }
+
+    /// <summary>
+    /// The distance limit liblzma derives from a declared dictionary size (lz_decoder_init):
+    /// at least 4 KiB, rounded up to a multiple of 16. Sizes near 2 GiB and more are no limit.
+    /// </summary>
+    internal static int DistanceLimit(uint dictionarySize)
+        => (int)Math.Min((Math.Max(dictionarySize, 4096u) + 15L) & ~15L, int.MaxValue);
 
     // Layout offsets for length coder probs:
     // [0] = choice, [1] = choice2

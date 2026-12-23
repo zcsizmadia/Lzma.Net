@@ -226,7 +226,10 @@ internal sealed class XzStreamingBlockDecoder : IDisposable
 
         if (_lzma == null || (resetState && _lzma.LcLp != _lc + _lp))
         {
-            _lzma = new LzmaDecoder(_lc, _lp, _pb);
+            _lzma = new LzmaDecoder(_lc, _lp, _pb)
+            {
+                DictionarySizeLimit = LzmaDecoder.DistanceLimit((uint)_info.DictSize),
+            };
         }
         else if (resetState)
         {
