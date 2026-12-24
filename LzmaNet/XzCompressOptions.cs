@@ -76,10 +76,11 @@ public sealed class XzCompressOptions
     /// <para>Use it when there are fewer blocks than CPUs: for input that fits in one block, or
     /// with a large <see cref="BlockSize"/>. <see cref="Threads"/> splits the work better when
     /// there are enough blocks. The gain is smallest on very repetitive data.</para>
-    /// <para>It comes on top of <see cref="Threads"/>. To keep from running more threads than
-    /// CPUs, blocks encoded in parallel use it only when twice <see cref="Threads"/> is at most
-    /// <see cref="Environment.ProcessorCount"/> (so never with 0), and a block encoded alone only when there are
-    /// at least two CPUs. Each thread's queue takes 2 MB.</para>
+    /// <para>It comes on top of <see cref="Threads"/>, but only uses CPUs that no block needs:
+    /// from the start of each block when twice <see cref="Threads"/> is at most
+    /// <see cref="Environment.ProcessorCount"/>, and otherwise (as with 0) once the last full
+    /// block has started, which is usually when the stream is disposed. Each thread's queue
+    /// takes 2 MB.</para>
     /// </remarks>
     public bool MatchFinderThread { get; set; }
 

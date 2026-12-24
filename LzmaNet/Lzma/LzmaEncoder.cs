@@ -182,28 +182,29 @@ internal sealed class LzmaEncoder : IDisposable
     private const int kFeedAhead = 4096;
 
     /// <summary>
-    /// Smallest block worth a finder thread: starting one takes about as long as encoding
-    /// a few hundred bytes, and a smaller block has little to gain.
+    /// Least input worth a finder thread: starting one takes about as long as encoding a few
+    /// hundred bytes, and less input has little to gain.
     /// </summary>
-    internal const int MinFinderThreadBlock = 1 << 16;
+    internal const int MinFinderThreadInput = 1 << 16;
+
+    /// <summary>
+    /// Where <see cref="EncodeLzma2Chunk"/> gets a CPU to run the match finder on a thread of
+    /// its own. The output is the same. <c>null</c>: never. Not used for the last
+    /// <see cref="MinFinderThreadInput"/> bytes of a block, nor by the fast parser, whose
+    /// finder skips most of the searches a thread would have to do.
+    /// </summary>
+    public FinderThreadBudget? FinderThreads { get; set; }
+
+    private FinderThreadBudget? _lender; // of the running finder thread's CPU
 
     /// <summary>
     /// Starts a block for <see cref="EncodeLzma2Chunk"/>, with state and dictionary reset.
     /// Call <see cref="EndLzma2Block"/> after the last chunk, or when giving up on the block.
     /// </summary>
-    /// <param name="block">The whole block.</param>
-    /// <param name="finderThread">Run the match finder on a thread of its own. The output is
-    /// the same. Ignored for blocks under <see cref="MinFinderThreadBlock"/> and for the
-    /// fast parser, whose finder skips most of the searches a thread would have to do.</param>
-    public void BeginLzma2Block(ReadOnlySpan<byte> block, bool finderThread = false)
+    public void BeginLzma2Block(ReadOnlySpan<byte> block)
     {
         ResetState();
-        EndLzma2Block();
-        if (finderThread && _props.UseBinaryTree && _props.OptimalParse && block.Length >= MinFinderThreadBlock)
-        {
-            _matchFinder = _threadedFinder ??= new ThreadedMatchFinder(_finder);
-        }
-        _matchFinder.Reset(); // the dictionary: clears the finder's tables, once
+        ResetDictionary();
         // The binary-tree finder REQUIRES the whole block up front: its early subtree
         // adoption assumes the length limit never grows for later insertions, which
         // feeding in pieces would violate at the end of every piece (corrupting the tree).
@@ -226,6 +227,23 @@ internal sealed class LzmaEncoder : IDisposable
     {
         _threadedFinder?.Stop();
         _matchFinder = _finder;
+        _lender?.Release();
+        _lender = null;
+    }
+
+    /// <summary>
+    /// Moves the rest of the block's match finding to its own thread, if a CPU is free.
+    /// Called between chunks, where the finder stands at a position not searched yet.
+    /// </summary>
+    private void TryStartFinderThread(int remaining)
+    {
+        if (_lender != null || FinderThreads == null || remaining < MinFinderThreadInput
+            || !_props.UseBinaryTree || !_props.OptimalParse || !FinderThreads.TryTake())
+            return;
+        _lender = FinderThreads; // from here on, EndLzma2Block gives the CPU back
+        _threadedFinder ??= new ThreadedMatchFinder(_finder);
+        _threadedFinder.Attach();
+        _matchFinder = _threadedFinder;
     }
 
     /// <summary>
@@ -244,6 +262,7 @@ internal sealed class LzmaEncoder : IDisposable
     /// uncompressed and reset the state before the next chunk.</returns>
     public long EncodeLzma2Chunk(ReadOnlySpan<byte> block, int chunkStart, Stream output, out int consumed)
     {
+        TryStartFinderThread(block.Length - chunkStart);
         _lzma2Chunk = true;
         try
         {

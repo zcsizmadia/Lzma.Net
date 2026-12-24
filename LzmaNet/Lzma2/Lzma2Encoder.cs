@@ -2,6 +2,7 @@
 
 using System.Buffers;
 
+using LzmaNet.LZ;
 using LzmaNet.Lzma;
 
 using LzmaNet.Compatibility;
@@ -26,11 +27,15 @@ internal sealed class Lzma2Encoder : IDisposable
     internal int MatchFinderBufferLength => _encoder.MatchFinderBufferLength;
 
     /// <summary>
-    /// Whether the next blocks run their match finder on a thread of its own, where that
-    /// can help (see <see cref="LzmaEncoder.BeginLzma2Block"/>). The output is the same.
-    /// The thread never outlives <see cref="Encode"/>.
+    /// Where blocks get a CPU to run their match finder on a thread of its own, or <c>null</c>
+    /// (see <see cref="LzmaEncoder.FinderThreads"/>). The thread never outlives
+    /// <see cref="Encode"/>.
     /// </summary>
-    public bool UseFinderThread { get; set; }
+    public FinderThreadBudget? FinderThreads
+    {
+        get => _encoder.FinderThreads;
+        set => _encoder.FinderThreads = value;
+    }
 
     /// <inheritdoc cref="LzmaEncoder.FinderThreadRunning"/>
     internal bool FinderThreadRunning => _encoder.FinderThreadRunning;
@@ -72,7 +77,7 @@ internal sealed class Lzma2Encoder : IDisposable
 
         try
         {
-            _encoder.BeginLzma2Block(span, UseFinderThread);
+            _encoder.BeginLzma2Block(span);
 
             bool firstChunk = true;      // block start: dictionary reset must be signaled
             bool propsSent = false;      // properties byte sent in this block yet?

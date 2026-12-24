@@ -3,6 +3,7 @@
 using System.Runtime.ExceptionServices;
 
 using LzmaNet.Compatibility;
+using LzmaNet.LZ;
 using LzmaNet.Lzma;
 using LzmaNet.Lzma2;
 using LzmaNet.Xz;
@@ -320,14 +321,23 @@ public sealed class XzCompressStream : Stream
         int len = Math.Min(PendingInput, _blockSize);
         var data = _inputBuffer.GetBuffer().AsMemory(_inputStart, len);
 
-        var (unpaddedSize, uncompressedSize) = XzBlock.WriteBlock(
-            _baseStream, data, EncoderForBlock(PropsForBlock(len)),
-            _checkType, _filterId, _filterProps, _blockOutput ??= NewBlockOutput(len));
+        FinderThreadBudget? finderThreads = FinderThreads;
+        finderThreads?.BlockStarted();
+        try
+        {
+            var (unpaddedSize, uncompressedSize) = XzBlock.WriteBlock(
+                _baseStream, data, EncoderForBlock(PropsForBlock(len)),
+                _checkType, _filterId, _filterProps, _blockOutput ??= NewBlockOutput(len));
 
-        _blockOutput.TrimAfterBlock();
-        _indexRecords.Add((unpaddedSize, uncompressedSize));
-        ShiftInputBuffer(len);
-        ReportProgress(uncompressedSize);
+            _blockOutput.TrimAfterBlock();
+            _indexRecords.Add((unpaddedSize, uncompressedSize));
+            ShiftInputBuffer(len);
+            ReportProgress(uncompressedSize);
+        }
+        finally
+        {
+            finderThreads?.Release();
+        }
     }
 
     private async Task FlushBlockAsync(CancellationToken cancellationToken)
@@ -337,15 +347,24 @@ public sealed class XzCompressStream : Stream
         int len = Math.Min(PendingInput, _blockSize);
         var data = _inputBuffer.GetBuffer().AsMemory(_inputStart, len);
 
-        var (unpaddedSize, uncompressedSize) = await XzBlock.WriteBlockAsync(
-            _baseStream, data, EncoderForBlock(PropsForBlock(len)),
-            _checkType, _filterId, _filterProps, _blockOutput ??= NewBlockOutput(len),
-            cancellationToken).ConfigureAwait(false);
+        FinderThreadBudget? finderThreads = FinderThreads;
+        finderThreads?.BlockStarted();
+        try
+        {
+            var (unpaddedSize, uncompressedSize) = await XzBlock.WriteBlockAsync(
+                _baseStream, data, EncoderForBlock(PropsForBlock(len)),
+                _checkType, _filterId, _filterProps, _blockOutput ??= NewBlockOutput(len),
+                cancellationToken).ConfigureAwait(false);
 
-        _blockOutput.TrimAfterBlock();
-        _indexRecords.Add((unpaddedSize, uncompressedSize));
-        ShiftInputBuffer(len);
-        ReportProgress(uncompressedSize);
+            _blockOutput.TrimAfterBlock();
+            _indexRecords.Add((unpaddedSize, uncompressedSize));
+            ShiftInputBuffer(len);
+            ReportProgress(uncompressedSize);
+        }
+        finally
+        {
+            finderThreads?.Release();
+        }
     }
 
     /// <summary>
@@ -384,18 +403,19 @@ public sealed class XzCompressStream : Stream
             _encoder = NewEncoder(props);
             _encoderDictionarySize = props.DictionarySize;
         }
-        // Set for every block: the encoder may come from a slot of the pipeline.
-        _encoder.UseFinderThread = UseFinderThread(parallelBlocks: 1);
         return _encoder;
     }
 
+    private FinderThreadBudget? _finderThreads;
+
     /// <summary>
-    /// Whether to run a block's match finder on a second thread, when
-    /// <paramref name="parallelBlocks"/> blocks may encode at once: only if every one of
-    /// them can have two CPUs. With fewer, the extra threads would compete with the blocks.
+    /// The CPUs blocks may use for match finder threads, or <c>null</c> without
+    /// <see cref="XzCompressOptions.MatchFinderThread"/>. Open from the start when every
+    /// block in flight can have two CPUs, else once the last parallel block has started.
     /// </summary>
-    internal bool UseFinderThread(int parallelBlocks)
-        => _matchFinderThread && parallelBlocks <= ProcessorCount / 2;
+    internal FinderThreadBudget? FinderThreads => _matchFinderThread
+        ? _finderThreads ??= new FinderThreadBudget(ProcessorCount, open: _threads <= ProcessorCount / 2)
+        : null;
 
     /// <summary>CPUs assumed when deciding on finder threads. Tests replace it.</summary>
     internal int ProcessorCount { get; init; } = Environment.ProcessorCount;
@@ -509,7 +529,6 @@ public sealed class XzCompressStream : Stream
         Slot slot = _idleSlots.Count > 0
             ? _idleSlots.Pop()
             : new Slot(NewEncoder(PropsForBlock(len)), new byte[len], NewBlockOutput(len));
-        slot.Encoder.UseFinderThread = UseFinderThread(_threads);
         _inputBuffer.GetBuffer().AsSpan(_inputStart, len).CopyTo(slot.Input);
         ShiftInputBuffer(len);
 
@@ -517,13 +536,24 @@ public sealed class XzCompressStream : Stream
         ulong filterId = _filterId;
         byte[]? filterProps = _filterProps;
 
+        // Counted from here, not from when a worker picks it up: its CPU is spoken for.
+        FinderThreadBudget? finderThreads = FinderThreads;
+        finderThreads?.BlockStarted();
+
         return StartEncode(() =>
         {
-            // If the encode throws, the slot is dropped with the task: the encoder may
-            // have stopped mid-block, so it is never reused.
-            var (start, length, unpaddedSize) = XzBlock.EncodeBlock(
-                slot.Input.AsMemory(0, len), slot.Encoder, checkType, filterId, filterProps, slot.Output);
-            return new EncodedBlock(slot, start, length, unpaddedSize, len);
+            try
+            {
+                // If the encode throws, the slot is dropped with the task: the encoder may
+                // have stopped mid-block, so it is never reused.
+                var (start, length, unpaddedSize) = XzBlock.EncodeBlock(
+                    slot.Input.AsMemory(0, len), slot.Encoder, checkType, filterId, filterProps, slot.Output);
+                return new EncodedBlock(slot, start, length, unpaddedSize, len);
+            }
+            finally
+            {
+                finderThreads?.Release();
+            }
         });
     }
 
@@ -583,7 +613,7 @@ public sealed class XzCompressStream : Stream
     private Lzma2Encoder NewEncoder(LzmaEncoderProperties props)
     {
         EncodersCreated++;
-        return new Lzma2Encoder(props);
+        return new Lzma2Encoder(props) { FinderThreads = FinderThreads };
     }
 
     /// <summary>Encoders this stream has built, each with MiBs of tables. Exposed for tests.</summary>
@@ -625,6 +655,7 @@ public sealed class XzCompressStream : Stream
         {
             while (PendingInput >= _blockSize)
                 EnqueueBlock();
+            FinderThreads?.Open(); // CPUs without a block now stay free
             while (_inFlight.Count > 0)
                 CompleteOldestBlock();
             TakeSlotForFinalBlock();
@@ -656,6 +687,7 @@ public sealed class XzCompressStream : Stream
         {
             while (PendingInput >= _blockSize)
                 await EnqueueBlockAsync(cancellationToken).ConfigureAwait(false);
+            FinderThreads?.Open(); // CPUs without a block now stay free
             while (_inFlight.Count > 0)
                 await CompleteOldestBlockAsync(cancellationToken).ConfigureAwait(false);
             TakeSlotForFinalBlock();
