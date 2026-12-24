@@ -141,6 +141,24 @@ liblzma's nice_len limit, it searches and orders the tree on prefixes of
 walking to the full 273 bytes made repetitive data encode about 2× slower,
 while the limit costs 0.2–0.3% output size on Silesia.
 
+### Match finder thread
+
+`XzCompressOptions.MatchFinderThread` searches for matches on a second thread within
+each block, for input with fewer blocks than CPUs. It is off by default, and every
+other figure on this page is without it. The output is the same byte for byte. All of
+Silesia, one or two runs each:
+
+| Config | Off | On | Speedup |
+|---|---:|---:|---:|
+| preset 9, `Threads = 1` | 79.3 s | 57.2 s | 1.4× |
+| preset 6, `Threads = 1` | 66.4 s | 41.2 s | 1.6× |
+| preset 6, `Threads = 4` | 21.1–21.3 s | 13.7–14.5 s | 1.5× |
+| preset 6, `Threads = 0`, 64 CPUs | 10.7 s | 7.1–7.5 s | 1.5× |
+| preset 6, `Threads = 0`, 8 CPUs | 18.0–18.5 s | 14.0–15.6 s | 1.2× |
+
+It takes up to about 20% more CPU time in total. With enough blocks to keep every CPU
+busy, or on very repetitive data, it gains nothing.
+
 ### Optimal-parser encode throughput
 
 `dotnet run --project LzmaNet.Benchmark -c Release -- optimal` isolates the

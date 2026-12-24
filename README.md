@@ -16,7 +16,7 @@ A **native C# implementation** of the XZ/LZMA2/LZMA compression format. No nativ
 - **Streaming API** — `XzCompressStream` and `XzDecompressStream` for processing data without loading it all into memory
 - **One-shot API** — `XzCompressor.Compress` / `Decompress` for simple byte-array operations
 - **Async API** — `CompressAsync` / `DecompressAsync` and async stream methods for non-blocking I/O
-- **Multi-threaded compression** — pipelined parallel block compression via the `Threads` option; output is byte-identical to single-threaded mode. `MatchFinderThread` adds a second thread *within* a block, for input that is a single large block (1.6–1.8× as fast at presets 4–9)
+- **Multi-threaded compression** — pipelined parallel block compression via the `Threads` option; output is byte-identical to single-threaded mode. `MatchFinderThread` adds a second thread *within* a block, for input with fewer blocks than CPUs (up to 1.8× as fast at presets 4–9)
 - **Multi-threaded decompression** — parallel block decoding of multi-block streams via `XzCompressor.Decompress(data, threads)` / `new XzDecompressStream(stream, threads)`, in both sync and async read paths
 - **Random access** — `XzSeekableStream` seeks anywhere in the uncompressed data and decodes only the blocks it needs, using the XZ index
 - **BCJ/Delta filters** — encode *and* decode support for x86, ARM, ARM64, ARM-Thumb, PowerPC, SPARC, IA-64, RISC-V, and Delta filters; BCJ dramatically improves ratio on executables (`XzCompressOptions.Filter`)
@@ -98,6 +98,42 @@ using (var xz = new XzCompressStream(output))
     input.CopyTo(xz);
 }
 ```
+
+Disposing the stream completes the file, even if the copy failed. When a partial file
+must not look complete, call `Abort()` first (`LzmaAloneCompressStream` has it too):
+
+```csharp
+using (var xz = new XzCompressStream(output))
+{
+    try
+    {
+        input.CopyTo(xz);
+    }
+    catch
+    {
+        xz.Abort();   // no index or footer: readers report the file as truncated
+        throw;
+    }
+}
+```
+
+### Compress one large block faster
+
+```csharp
+using LzmaNet;
+
+var options = new XzCompressOptions
+{
+    Preset = 9,
+    Threads = 0,                // compress blocks in parallel
+    MatchFinderThread = true,   // and use idle CPUs within each block
+};
+byte[] compressed = XzCompressor.Compress(data, options);
+```
+
+`Threads` needs several blocks to help, and at preset 9 a block is 128 MB by default.
+`MatchFinderThread` speeds up each block at presets 4–9, with the same output. See the
+[API reference](https://github.com/zcsizmadia/Lzma.Net/blob/main/API.md#matchfinderthread) for when it helps.
 
 ### Stream API — decompress a file
 
@@ -212,11 +248,19 @@ All tuning knobs are exposed through the `XzCompressOptions` class:
 | `MatchFinderThread` | `bool` | `false` | Search for matches on a second thread within each block (presets 4–9 and `Extreme`). |
 | `CheckType` | `XzCheckType` | `Crc64` | Integrity check: `None`, `Crc32`, `Crc64`, or `Sha256`. |
 | `DictionarySize` | `int?` | `null` | Override the preset's dictionary size (bytes, min 4 KB). For one-shot `Compress`/`CompressAsync` and `.lzma` compression, the effective dictionary is automatically capped at the input size when not set explicitly. |
-| `BlockSize` | `int?` | `null` | XZ block size (bytes, min 4 KB). `null` = `max(dict×2, 1 MB)`. Blocks are the unit of parallel processing and random access. |
+| `BlockSize` | `int?` | `null` | XZ block size (bytes, 4 KB to `XzCompressOptions.MaxBlockSize`, about 2 GiB). `null` = `max(dict×2, 1 MB)`. Blocks are the unit of parallel processing and random access. |
 | `Filter` | `XzFilterType` | `None` | Optional BCJ/Delta pre-compression filter (`X86`, `Arm64`, `Delta`, …). |
 | `DeltaDistance` | `int` | `1` | Byte distance for the Delta filter (1–256). |
 
-Decompression is configured through `XzDecompressOptions` (`Threads`, `MaxOutputSize`, `BufferPool`).
+Decompression is configured through `XzDecompressOptions`:
+
+| Property | Type | Default | Description |
+|---|---|---|---|
+| `Threads` | `int` | `1` | `0` = all CPUs, `1` = single-threaded, `N` = up to N threads, one per block. |
+| `MaxOutputSize` | `long` | `long.MaxValue` | Reject larger output before allocating it. Set it for untrusted input. |
+| `BufferPool` | `ArrayPool<byte>` | `Shared` | Pool for decode buffers. Use [one of your own](https://github.com/zcsizmadia/Lzma.Net/blob/main/API.md#bufferpool) if a long-lived application should not keep them. |
+
+See [API.md](https://github.com/zcsizmadia/Lzma.Net/blob/main/API.md) for the full reference.
 
 ### Preset dictionary sizes
 
