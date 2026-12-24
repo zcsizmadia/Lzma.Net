@@ -4,6 +4,7 @@ using LzmaNet.Compatibility;
 using LzmaNet.LZ;
 using LzmaNet.RangeCoder;
 
+using System.Buffers;
 using System.Runtime.CompilerServices;
 #if NET8_0_OR_GREATER
 using System.Runtime.InteropServices;
@@ -990,8 +991,9 @@ internal sealed class LzmaEncoder : IDisposable
         if (_opt != null)
             return;
         _opt = new OptNode[kNumOpts];
-        _optMatchDist = new int[kNumOpts * (LzmaConstants.kMatchMaxLen + 1)];
-        _optMatchLen = new int[kNumOpts * (LzmaConstants.kMatchMaxLen + 1)];
+        // Over 1 MB each: pooled, so that a stream per small block does not pay for them again.
+        _optMatchDist = ArrayPool<int>.Shared.Rent(kNumOpts * (LzmaConstants.kMatchMaxLen + 1));
+        _optMatchLen = ArrayPool<int>.Shared.Rent(kNumOpts * (LzmaConstants.kMatchMaxLen + 1));
         _optMatchCount = new int[kNumOpts];
         _optOpsLen = new int[kNumOpts];
         _optOpsBack = new int[kNumOpts];
@@ -1628,5 +1630,13 @@ internal sealed class LzmaEncoder : IDisposable
     {
         EndLzma2Block(); // the thread uses the tables that go back to the pool
         _finder.Dispose();
+        if (_optMatchDist != null)
+        {
+            ArrayPool<int>.Shared.Return(_optMatchDist);
+            ArrayPool<int>.Shared.Return(_optMatchLen!);
+            _optMatchDist = null;
+            _optMatchLen = null;
+            _opt = null;
+        }
     }
 }
