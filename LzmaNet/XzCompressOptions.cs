@@ -68,6 +68,22 @@ public sealed class XzCompressOptions
     public int Threads { get; set; } = 1;
 
     /// <summary>
+    /// When <c>true</c>, searches for matches on a second thread while each block is encoded.
+    /// This speeds up a block at presets 4–9 and with <see cref="Extreme"/>, and the output is
+    /// the same byte for byte. Presets 0–3 ignore it. Default is <c>false</c>.
+    /// </summary>
+    /// <remarks>
+    /// <para>Use it when there are fewer blocks than CPUs: for input that fits in one block, or
+    /// with a large <see cref="BlockSize"/>. <see cref="Threads"/> splits the work better when
+    /// there are enough blocks. The gain is smallest on very repetitive data.</para>
+    /// <para>It comes on top of <see cref="Threads"/>. To keep from running more threads than
+    /// CPUs, blocks encoded in parallel use it only when twice <see cref="Threads"/> is at most
+    /// <see cref="Environment.ProcessorCount"/> (so never with 0), and a block encoded alone only when there are
+    /// at least two CPUs. Each thread's queue takes 2 MB.</para>
+    /// </remarks>
+    public bool MatchFinderThread { get; set; }
+
+    /// <summary>
     /// Integrity check type written into the XZ stream. Default is CRC64.
     /// </summary>
     /// <seealso cref="XzCheckType"/>

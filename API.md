@@ -452,6 +452,26 @@ When using multiple threads, the input is split into blocks that are compressed 
 
 ---
 
+#### MatchFinderThread
+
+```csharp
+public bool MatchFinderThread { get; set; } = false;
+```
+
+When `true`, a second thread searches for matches while each block is encoded. It applies to presets 4–9 and to `Extreme`; presets 0–3 ignore it. The output is the same byte for byte.
+
+Use it when there are fewer blocks than CPUs: for input that fits in one block, or with a large `BlockSize`. `Threads` alone can't speed up a single block. On 40 MB of the Silesia corpus with two CPUs, it compressed about 1.6× as fast at preset 4, 1.7× at preset 6 and 1.8× at preset 9, for up to about 20% more CPU time in total. Very repetitive data, such as logs, gains almost nothing.
+
+It comes on top of `Threads`, but never runs more threads than CPUs:
+
+- Blocks encoded in parallel use it only when `Threads` × 2 is at most `Environment.ProcessorCount`. With `Threads = 0` they never do: set `Threads` to half the CPUs or fewer to use both.
+- A block encoded alone (`Threads = 1`, or the last, partial block) uses it when there are at least two CPUs.
+- Blocks under 64 KiB don't use it.
+
+Each finder thread's queue takes 2 MB. The thread ends with its block, also when compression fails.
+
+---
+
 #### CheckType
 
 ```csharp

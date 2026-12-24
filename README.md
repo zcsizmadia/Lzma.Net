@@ -16,7 +16,7 @@ A **native C# implementation** of the XZ/LZMA2/LZMA compression format. No nativ
 - **Streaming API** — `XzCompressStream` and `XzDecompressStream` for processing data without loading it all into memory
 - **One-shot API** — `XzCompressor.Compress` / `Decompress` for simple byte-array operations
 - **Async API** — `CompressAsync` / `DecompressAsync` and async stream methods for non-blocking I/O
-- **Multi-threaded compression** — pipelined parallel block compression via the `Threads` option; output is byte-identical to single-threaded mode
+- **Multi-threaded compression** — pipelined parallel block compression via the `Threads` option; output is byte-identical to single-threaded mode. `MatchFinderThread` adds a second thread *within* a block, for input that is a single large block (1.6–1.8× as fast at presets 4–9)
 - **Multi-threaded decompression** — parallel block decoding of multi-block streams via `XzCompressor.Decompress(data, threads)` / `new XzDecompressStream(stream, threads)`, in both sync and async read paths
 - **Random access** — `XzSeekableStream` seeks anywhere in the uncompressed data and decodes only the blocks it needs, using the XZ index
 - **BCJ/Delta filters** — encode *and* decode support for x86, ARM, ARM64, ARM-Thumb, PowerPC, SPARC, IA-64, RISC-V, and Delta filters; BCJ dramatically improves ratio on executables (`XzCompressOptions.Filter`)
@@ -209,6 +209,7 @@ All tuning knobs are exposed through the `XzCompressOptions` class:
 | `Preset` | `int` | `6` | Compression level 0–9. Higher = smaller output, more CPU/memory. Presets 0–3 use xz's fast-mode parser, 4–9 use BT4 + optimal parsing (as xz does). |
 | `Extreme` | `bool` | `false` | When `true`, spends significantly more CPU to improve ratio. Equivalent to `xz -e`. |
 | `Threads` | `int` | `1` | `0` = all CPUs, `1` = single-threaded, `N` = N threads. |
+| `MatchFinderThread` | `bool` | `false` | Search for matches on a second thread within each block (presets 4–9 and `Extreme`). |
 | `CheckType` | `XzCheckType` | `Crc64` | Integrity check: `None`, `Crc32`, `Crc64`, or `Sha256`. |
 | `DictionarySize` | `int?` | `null` | Override the preset's dictionary size (bytes, min 4 KB). For one-shot `Compress`/`CompressAsync` and `.lzma` compression, the effective dictionary is automatically capped at the input size when not set explicitly. |
 | `BlockSize` | `int?` | `null` | XZ block size (bytes, min 4 KB). `null` = `max(dict×2, 1 MB)`. Blocks are the unit of parallel processing and random access. |

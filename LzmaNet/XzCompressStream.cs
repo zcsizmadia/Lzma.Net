@@ -40,6 +40,7 @@ public sealed class XzCompressStream : Stream
     private readonly MemoryStream _inputBuffer;
     private readonly int _blockSize;
     private readonly int _threads;
+    private readonly bool _matchFinderThread;
     private readonly List<(long unpaddedSize, long uncompressedSize)> _indexRecords;
     private readonly ulong _filterId;
     private readonly byte[]? _filterProps;
@@ -66,6 +67,7 @@ public sealed class XzCompressStream : Stream
         _leaveOpen = leaveOpen;
         _checkType = opts.CheckTypeValue;
         _threads = opts.ResolvedThreads;
+        _matchFinderThread = opts.MatchFinderThread;
 
         var props = LzmaEncoderProperties.FromPreset(opts.Preset, opts.Extreme);
         if (opts.DictionarySize.HasValue)
@@ -382,8 +384,21 @@ public sealed class XzCompressStream : Stream
             _encoder = NewEncoder(props);
             _encoderDictionarySize = props.DictionarySize;
         }
+        // Set for every block: the encoder may come from a slot of the pipeline.
+        _encoder.UseFinderThread = UseFinderThread(parallelBlocks: 1);
         return _encoder;
     }
+
+    /// <summary>
+    /// Whether to run a block's match finder on a second thread, when
+    /// <paramref name="parallelBlocks"/> blocks may encode at once: only if every one of
+    /// them can have two CPUs. With fewer, the extra threads would compete with the blocks.
+    /// </summary>
+    internal bool UseFinderThread(int parallelBlocks)
+        => _matchFinderThread && parallelBlocks <= ProcessorCount / 2;
+
+    /// <summary>CPUs assumed when deciding on finder threads. Tests replace it.</summary>
+    internal int ProcessorCount { get; init; } = Environment.ProcessorCount;
 
     // Output buffer for blocks encoded on the caller's thread, reused for every block.
     private XzBlock.BlockOutput? _blockOutput;
@@ -494,6 +509,7 @@ public sealed class XzCompressStream : Stream
         Slot slot = _idleSlots.Count > 0
             ? _idleSlots.Pop()
             : new Slot(NewEncoder(PropsForBlock(len)), new byte[len], NewBlockOutput(len));
+        slot.Encoder.UseFinderThread = UseFinderThread(_threads);
         _inputBuffer.GetBuffer().AsSpan(_inputStart, len).CopyTo(slot.Input);
         ShiftInputBuffer(len);
 

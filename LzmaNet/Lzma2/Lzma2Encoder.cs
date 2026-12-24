@@ -26,6 +26,19 @@ internal sealed class Lzma2Encoder : IDisposable
     internal int MatchFinderBufferLength => _encoder.MatchFinderBufferLength;
 
     /// <summary>
+    /// Whether the next blocks run their match finder on a thread of its own, where that
+    /// can help (see <see cref="LzmaEncoder.BeginLzma2Block"/>). The output is the same.
+    /// The thread never outlives <see cref="Encode"/>.
+    /// </summary>
+    public bool UseFinderThread { get; set; }
+
+    /// <inheritdoc cref="LzmaEncoder.FinderThreadRunning"/>
+    internal bool FinderThreadRunning => _encoder.FinderThreadRunning;
+
+    /// <inheritdoc cref="LzmaEncoder.FinderThreadsStarted"/>
+    internal int FinderThreadsStarted => _encoder.FinderThreadsStarted;
+
+    /// <summary>
     /// Creates a new LZMA2 encoder with the given properties.
     /// </summary>
     public Lzma2Encoder(LzmaEncoderProperties props)
@@ -57,48 +70,55 @@ internal sealed class Lzma2Encoder : IDisposable
         // Reuse a single MemoryStream across chunks to avoid per-chunk allocation
         using var compressedStream = new MemoryStream(LzmaEncoder.Lzma2MaxCompressed);
 
-        _encoder.BeginLzma2Block(span);
-
-        bool firstChunk = true;      // block start: dictionary reset must be signaled
-        bool propsSent = false;      // properties byte sent in this block yet?
-        bool needStateReset = false; // required after a stored-uncompressed chunk
-
-        while (remaining > 0)
+        try
         {
-            if (needStateReset)
-                _encoder.ResetState();
+            _encoder.BeginLzma2Block(span, UseFinderThread);
 
-            compressedStream.SetLength(0);
-            long written = _encoder.EncodeLzma2Chunk(span, pos, compressedStream, out int thisChunk);
-            int compressedLen = (int)compressedStream.Length;
-            // Never happens (see the chunk stops in LzmaEncoder), but the header would silently
-            // store a truncated size and the file would be corrupt.
-            if (written > LzmaEncoder.Lzma2MaxCompressed)
-                throw new InvalidOperationException("An LZMA2 chunk exceeded 64 KiB of compressed data.");
+            bool firstChunk = true;      // block start: dictionary reset must be signaled
+            bool propsSent = false;      // properties byte sent in this block yet?
+            bool needStateReset = false; // required after a stored-uncompressed chunk
 
-            if (written >= 0 && compressedLen < thisChunk)
+            while (remaining > 0)
             {
-                // LZMA chunk. Reset bits: 3 = dict+state+props (block start),
-                // 2 = state+props, 1 = state only, 0 = continuation.
-                int resetBits = firstChunk ? 3 : needStateReset ? (propsSent ? 1 : 2) : 0;
-                WriteLzmaChunk(output, span.Slice(pos, thisChunk),
-                    compressedStream.GetBuffer().AsSpan(0, compressedLen), resetBits);
-                propsSent |= resetBits >= 2;
-                needStateReset = false;
-            }
-            else
-            {
-                // Store uncompressed. The encoder's probability state has diverged
-                // from what the decoder sees (the LZMA output was discarded), and
-                // the LZMA2 spec requires a state reset on the next LZMA chunk
-                // after an uncompressed chunk anyway.
-                WriteUncompressedChunk(output, span.Slice(pos, thisChunk), dictReset: firstChunk);
-                needStateReset = true;
-            }
+                if (needStateReset)
+                    _encoder.ResetState();
 
-            firstChunk = false;
-            pos += thisChunk;
-            remaining -= thisChunk;
+                compressedStream.SetLength(0);
+                long written = _encoder.EncodeLzma2Chunk(span, pos, compressedStream, out int thisChunk);
+                int compressedLen = (int)compressedStream.Length;
+                // Never happens (see the chunk stops in LzmaEncoder), but the header would silently
+                // store a truncated size and the file would be corrupt.
+                if (written > LzmaEncoder.Lzma2MaxCompressed)
+                    throw new InvalidOperationException("An LZMA2 chunk exceeded 64 KiB of compressed data.");
+
+                if (written >= 0 && compressedLen < thisChunk)
+                {
+                    // LZMA chunk. Reset bits: 3 = dict+state+props (block start),
+                    // 2 = state+props, 1 = state only, 0 = continuation.
+                    int resetBits = firstChunk ? 3 : needStateReset ? (propsSent ? 1 : 2) : 0;
+                    WriteLzmaChunk(output, span.Slice(pos, thisChunk),
+                        compressedStream.GetBuffer().AsSpan(0, compressedLen), resetBits);
+                    propsSent |= resetBits >= 2;
+                    needStateReset = false;
+                }
+                else
+                {
+                    // Store uncompressed. The encoder's probability state has diverged
+                    // from what the decoder sees (the LZMA output was discarded), and
+                    // the LZMA2 spec requires a state reset on the next LZMA chunk
+                    // after an uncompressed chunk anyway.
+                    WriteUncompressedChunk(output, span.Slice(pos, thisChunk), dictReset: firstChunk);
+                    needStateReset = true;
+                }
+
+                firstChunk = false;
+                pos += thisChunk;
+                remaining -= thisChunk;
+            }
+        }
+        finally
+        {
+            _encoder.EndLzma2Block();
         }
 
         // End marker
