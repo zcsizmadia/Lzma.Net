@@ -165,6 +165,34 @@ public class CompressMemoryTests
         await Assert.That(allocated).IsLessThan(zeros.Length + (8 << 20));
     }
 
+    // A container file writes one stream per block. From 5.8.4.4 to 5.8.5.4 each stream allocated
+    // the optimal parser's match tables, 2.2 MB, however small its input.
+    [Test]
+    [Arguments(4)]
+    [Arguments(6)]
+    public async Task AStreamOfASmallInput_ReusesTheParserTables(int preset)
+    {
+        byte[] data = CompressOutputPinTests.Data(1000, 7);
+        var options = new XzCompressOptions { Preset = preset };
+        static void Compress(byte[] data, XzCompressOptions options)
+        {
+            using var xz = new XzCompressStream(Stream.Null, options);
+            xz.Write(data);
+        }
+        Compress(data, options); // JIT, ArrayPool
+
+        // The least of three runs, as above: a GC may trim the pool between runs.
+        long allocated = long.MaxValue;
+        for (int run = 0; run < 3; run++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            Compress(data, options);
+            allocated = Math.Min(allocated, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+
+        await Assert.That(allocated).IsLessThan(1 << 20);
+    }
+
     [Test]
     [Arguments(1, false)]
     [Arguments(1, true)]
