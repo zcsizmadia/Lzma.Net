@@ -462,13 +462,13 @@ When `true`, a second thread searches for matches while each block is encoded. I
 
 Use it when there are fewer blocks than CPUs: for input that fits in one block, or with a large `BlockSize`. `Threads` alone can't speed up a single block. On 40 MB of the Silesia corpus with two CPUs, it compressed about 1.6× as fast at preset 4, 1.7× at preset 6 and 1.8× at preset 9, for up to about 20% more CPU time in total. Very repetitive data, such as logs, gains almost nothing.
 
-It comes on top of `Threads`, but never runs more threads than CPUs:
+It comes on top of `Threads`. Finder threads only use CPUs (`Environment.ProcessorCount`) that no block needs:
 
-- Blocks encoded in parallel use it only when `Threads` × 2 is at most `Environment.ProcessorCount`. With `Threads = 0` they never do: set `Threads` to half the CPUs or fewer to use both.
-- A block encoded alone (`Threads = 1`, or the last, partial block) uses it when there are at least two CPUs.
-- Blocks under 64 KiB don't use it.
+- When `Threads` × 2 is at most the CPU count, every block gets one from its start.
+- With more threads, such as `Threads = 0`, blocks get one once the last full block has started, usually when the stream is disposed. Blocks already running pick up idle CPUs then, and more as other blocks finish. This helps when there are fewer blocks than CPUs, and at the end of longer input.
+- With one CPU there are none, and the last 64 KiB of a block never start one.
 
-Each finder thread's queue takes 2 MB. The thread ends with its block, also when compression fails.
+Each finder thread's queue takes 2 MB. A thread ends with its block, also when compression fails.
 
 ---
 

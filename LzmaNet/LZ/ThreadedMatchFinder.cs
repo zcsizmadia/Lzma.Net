@@ -7,7 +7,7 @@ using System.Runtime.ExceptionServices;
 namespace LzmaNet.LZ;
 
 /// <summary>
-/// Runs a match finder over a whole block on a thread of its own, ahead of the parser,
+/// Runs a match finder over the rest of a block on a thread of its own, ahead of the parser,
 /// which reads the results from a queue. The results are the same as the inner finder's:
 /// what it finds at a position depends only on the data, not on whether the parser asks
 /// (a skipped position is inserted either way).
@@ -54,21 +54,21 @@ internal sealed class ThreadedMatchFinder(IMatchFinder inner, int batchInts = 1 
 
     public int Available => _available;
 
-    /// <summary>Takes the whole input at once: nothing can be added after the first search.</summary>
-    public void SetInput(ReadOnlySpan<byte> data)
-    {
-        if (_producer != null)
-            throw new InvalidOperationException("The match finder thread needs the whole input up front.");
-        inner.SetInput(data);
-        _available += data.Length;
-    }
-
-    public void Reset()
+    /// <summary>
+    /// Takes over the inner finder, which must hold all the remaining input, at its current
+    /// position. The position must not have been searched yet.
+    /// </summary>
+    public void Attach()
     {
         Stop();
-        inner.Reset();
-        _available = 0;
+        _available = inner.Available;
     }
+
+    /// <summary>Not supported: the input goes to the inner finder, before <see cref="Attach"/>.</summary>
+    public void SetInput(ReadOnlySpan<byte> data) => throw new NotSupportedException();
+
+    /// <summary>Not supported: <see cref="Stop"/> this one and reset the inner finder.</summary>
+    public void Reset() => throw new NotSupportedException();
 
     public int FindMatches(Span<int> distances, Span<int> lengths, int maxMatches)
     {
@@ -185,7 +185,7 @@ internal sealed class ThreadedMatchFinder(IMatchFinder inner, int batchInts = 1 
 
     /// <summary>
     /// Stops the producer, waits for it to exit and returns the queue to the pool. The
-    /// inner finder must then be <see cref="Reset"/> before it is used again.
+    /// inner finder is then ahead of the parser: reset it before it is used again.
     /// </summary>
     public void Stop()
     {

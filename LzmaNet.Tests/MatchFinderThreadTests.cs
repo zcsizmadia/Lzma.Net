@@ -53,13 +53,13 @@ public class MatchFinderThreadTests
     [Arguments(9, true, Kind.Log)]
     public async Task Output_IsTheSame(int preset, bool extreme, Kind kind)
     {
-        foreach (int length in new[] { LzmaEncoder.MinFinderThreadBlock, 1_000_003 })
+        foreach (int length in new[] { LzmaEncoder.MinFinderThreadInput, 1_000_003 })
         {
             byte[] data = Data(kind, length);
             var props = LzmaEncoderProperties.FromPreset(preset, extreme);
             props.DictionarySize = 1 << 18; // smaller than the block: distances must stay within it
             using var plain = new Lzma2Encoder(props);
-            using var threaded = new Lzma2Encoder(props) { UseFinderThread = true };
+            using var threaded = new Lzma2Encoder(props) { FinderThreads = OneThread() };
             byte[] expected = Encode(plain, data);
 
             // Twice: the second block reuses the encoder and its queue.
@@ -71,18 +71,18 @@ public class MatchFinderThreadTests
             }
 
             // And without the thread again, on the same encoder.
-            threaded.UseFinderThread = false;
+            threaded.FinderThreads = null;
             await Assert.That(Encode(threaded, data).AsSpan().SequenceEqual(expected)).IsTrue();
             await Assert.That(threaded.FinderThreadsStarted).IsEqualTo(2);
         }
     }
 
     [Test]
-    [Arguments(3, LzmaEncoder.MinFinderThreadBlock)]     // the fast parser
-    [Arguments(6, LzmaEncoder.MinFinderThreadBlock - 1)] // too small
+    [Arguments(3, LzmaEncoder.MinFinderThreadInput)]     // the fast parser
+    [Arguments(6, LzmaEncoder.MinFinderThreadInput - 1)] // too small
     public async Task NoThread_WhereItCannotHelp(int preset, int length)
     {
-        using var encoder = new Lzma2Encoder(LzmaEncoderProperties.FromPreset(preset)) { UseFinderThread = true };
+        using var encoder = new Lzma2Encoder(LzmaEncoderProperties.FromPreset(preset)) { FinderThreads = OneThread() };
         Encode(encoder, Data(Kind.Mixed, length));
         await Assert.That(encoder.FinderThreadsStarted).IsEqualTo(0);
     }
@@ -114,21 +114,101 @@ public class MatchFinderThreadTests
         }
     }
 
+    /// <summary>Lends one CPU at a time, from the start.</summary>
+    private static FinderThreadBudget OneThread() => new(1, open: true);
+
     [Test]
-    [Arguments(true, 1, 1, false)]  // one CPU: the threads would take turns
-    [Arguments(true, 1, 2, true)]
-    [Arguments(true, 4, 8, true)]
-    [Arguments(true, 5, 8, false)]
-    [Arguments(true, 4, 7, false)]
-    [Arguments(false, 1, 64, false)] // off by default
-    public async Task Threads_NeverExceedTheProcessors(bool option, int parallelBlocks, int processors, bool expected)
+    [Arguments(1)]       // from the second chunk on
+    [Arguments(200_000)]
+    [Arguments(400_000)]
+    public async Task Output_IsTheSame_WhenTheThreadStartsMidBlock(int openAfter)
     {
-        using var xz = new XzCompressStream(new MemoryStream(), new XzCompressOptions { MatchFinderThread = option })
+        byte[] data = Data(Kind.Mixed, 2_000_000);
+        var props = LzmaEncoderProperties.FromPreset(6);
+        props.DictionarySize = 1 << 18;
+        using var plain = new Lzma2Encoder(props);
+        var budget = new FinderThreadBudget(1, open: false);
+        using var threaded = new Lzma2Encoder(props) { FinderThreads = budget };
+
+        using var output = new CallbackStream(length => { if (length >= openAfter) budget.Open(); });
+        threaded.Encode(data, output);
+
+        await Assert.That(threaded.FinderThreadsStarted).IsEqualTo(1);
+        await Assert.That(output.ToArray().AsSpan().SequenceEqual(Encode(plain, data))).IsTrue();
+        await Assert.That(budget.Free).IsEqualTo(1);
+    }
+
+    [Test]
+    [Arguments(1, 1, false)] // one CPU: the threads would take turns
+    [Arguments(1, 2, true)]
+    [Arguments(4, 8, true)]
+    [Arguments(5, 8, false)]
+    [Arguments(4, 7, false)]
+    public async Task Stream_LendsFromTheStart_OnlyIfEveryBlockCanHaveTwoCpus(int threads, int processors, bool open)
+    {
+        var options = new XzCompressOptions { MatchFinderThread = true, Threads = threads };
+        using var xz = new XzCompressStream(new MemoryStream(), options) { ProcessorCount = processors };
+        await Assert.That(xz.FinderThreads!.IsOpen).IsEqualTo(open);
+        using var off = new XzCompressStream(new MemoryStream());
+        await Assert.That(off.FinderThreads).IsNull(); // the default
+    }
+
+    /// <summary>
+    /// As many threads as CPUs (Threads = 0), but fewer blocks: once the last block has
+    /// started, the idle CPUs run finder threads.
+    /// </summary>
+    [Test]
+    [Arguments(4, 2, false)]
+    [Arguments(4, 2, true)]
+    [Arguments(3, 1, false)]
+    [Arguments(2, 0, false)] // both CPUs have a block; one may get a thread when the other ends
+    public async Task Stream_IdleCpus_RunFinderThreads(int threads, int atLeast, bool async)
+    {
+        byte[] data = Data(Kind.Mixed, 2 << 18);
+        byte[] expected = XzCompressor.Compress(data, new XzCompressOptions { BlockSize = 1 << 18 });
+        using var output = new MemoryStream();
+        XzCompressStream xz = null!;
+        // Holds both blocks until the stream lends, so neither can end before that.
+        var scheduler = new GateScheduler(() => xz.FinderThreads!.IsOpen);
+        xz = new XzCompressStream(output,
+            new XzCompressOptions { BlockSize = 1 << 18, Threads = threads, MatchFinderThread = true }, leaveOpen: true)
         {
-            ProcessorCount = processors,
+            ProcessorCount = threads,
+            EncodeScheduler = scheduler,
         };
-        await Assert.That(xz.UseFinderThread(parallelBlocks)).IsEqualTo(expected);
-        await Assert.That(new XzCompressOptions().MatchFinderThread).IsFalse();
+        xz.Write(data, 0, data.Length);
+        await Assert.That(xz.FinderThreads!.IsOpen).IsFalse();
+        if (async)
+            await xz.DisposeAsync();
+        else
+            xz.Dispose();
+
+        await Assert.That(output.ToArray().AsSpan().SequenceEqual(expected)).IsTrue();
+        await Assert.That(xz.FinderThreads.Lent).IsBetween(atLeast, 2);
+        await Assert.That(xz.FinderThreads.Free).IsEqualTo(threads); // everything was given back
+    }
+
+    [Test]
+    public async Task Budget_NeverLendsMoreThanIsFree()
+    {
+        var budget = new FinderThreadBudget(4, open: false);
+        budget.BlockStarted();
+        await Assert.That(budget.TryTake()).IsFalse(); // not open yet
+        budget.Open();
+        for (int i = 0; i < 3; i++)
+            await Assert.That(budget.TryTake()).IsTrue();
+        await Assert.That(budget.TryTake()).IsFalse();
+        budget.Release();
+        await Assert.That(budget.TryTake()).IsTrue();
+
+        for (int i = 0; i < 6; i++)
+            budget.BlockStarted(); // more blocks than CPUs
+        for (int i = 0; i < 6; i++)
+        {
+            await Assert.That(budget.TryTake()).IsFalse();
+            budget.Release();
+        }
+        await Assert.That(budget.Free).IsEqualTo(0);
     }
 
     [Test]
@@ -137,11 +217,16 @@ public class MatchFinderThreadTests
         byte[] data = Data(Kind.Mixed, 2_000_000); // far more than the queue holds
         var props = LzmaEncoderProperties.FromPreset(6);
         props.DictionarySize = 1 << 18;
-        using var encoder = new Lzma2Encoder(props) { UseFinderThread = true };
+        using var encoder = new Lzma2Encoder(props) { FinderThreads = OneThread() };
 
-        await Assert.That(() => encoder.Encode(data, new FailingStream(100_000))).ThrowsExactly<IOException>();
+        await Assert.That(() => encoder.Encode(data, new CallbackStream(length =>
+        {
+            if (length > 100_000)
+                throw new IOException("Disk full.");
+        }))).ThrowsExactly<IOException>();
         await Assert.That(encoder.FinderThreadsStarted).IsEqualTo(1);
         await Assert.That(encoder.FinderThreadRunning).IsFalse();
+        await Assert.That(encoder.FinderThreads!.Free).IsEqualTo(1);
 
         using var plain = new Lzma2Encoder(props);
         await Assert.That(Encode(encoder, data).AsSpan().SequenceEqual(Encode(plain, data))).IsTrue();
@@ -161,10 +246,14 @@ public class MatchFinderThreadTests
         for (int run = 0; run < 2; run++)
         {
             plain.Reset();
-            threaded.Reset();
+            threaded.Stop();
+            inner.Reset();
             plain.SetInput(data);
-            threaded.SetInput(data);
-            string? difference = Compare(plain, threaded, new Random(run), run == 0 ? data.Length / 2 : data.Length);
+            inner.SetInput(data);
+            plain.Skip(run * 1000); // the second run takes over partway
+            inner.Skip(run * 1000);
+            threaded.Attach();
+            string? difference = Compare(plain, threaded, new Random(run), run == 0 ? data.Length / 2 : data.Length - 1000);
             await Assert.That(difference).IsNull(); // the first run stops halfway, with the queue full
         }
 
@@ -204,17 +293,19 @@ public class MatchFinderThreadTests
     {
         using var inner = NewFinder();
         using var threaded = new ThreadedMatchFinder(inner);
-        threaded.SetInput(new byte[10]);
+        inner.SetInput(new byte[10]);
+        threaded.Attach();
         threaded.Skip(10);
         await Assert.That(() => threaded.MovePos()).ThrowsExactly<InvalidOperationException>();
-        await Assert.That(() => threaded.SetInput(new byte[1])).ThrowsExactly<InvalidOperationException>();
     }
 
     [Test]
     public async Task Finder_FailureOnItsThread_ReachesTheEncoder()
     {
-        using var threaded = new ThreadedMatchFinder(new FailingFinder(50_000), 0, 2);
-        threaded.SetInput(new byte[100_000]);
+        var inner = new FailingFinder(50_000);
+        inner.SetInput(new byte[100_000]);
+        using var threaded = new ThreadedMatchFinder(inner, 0, 2);
+        threaded.Attach();
         await Assert.That(() => threaded.Skip(100_000)).ThrowsExactly<OutOfMemoryException>();
         threaded.Stop();
         await Assert.That(threaded.IsRunning).IsFalse();
@@ -235,18 +326,27 @@ public class MatchFinderThreadTests
         public void Dispose() { }
     }
 
-    private sealed class FailingStream(int limit) : MemoryStream
+    /// <summary>Runs each task on a thread of its own, once <paramref name="isOpen"/>.</summary>
+    private sealed class GateScheduler(Func<bool> isOpen) : TaskScheduler
     {
-        private void Check()
+        protected override void QueueTask(Task task) => new Thread(() =>
         {
-            if (Length > limit)
-                throw new IOException("Disk full.");
-        }
+            SpinWait.SpinUntil(isOpen);
+            TryExecuteTask(task);
+        }) { IsBackground = true }.Start();
 
-        public override void Write(byte[] buffer, int offset, int count) { Check(); base.Write(buffer, offset, count); }
+        protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
+
+        protected override IEnumerable<Task> GetScheduledTasks() => [];
+    }
+
+    /// <summary>Calls back with the length before every write.</summary>
+    private sealed class CallbackStream(Action<long> beforeWrite) : MemoryStream
+    {
+        public override void Write(byte[] buffer, int offset, int count) { beforeWrite(Length); base.Write(buffer, offset, count); }
 #if NET8_0_OR_GREATER
-        public override void Write(ReadOnlySpan<byte> buffer) { Check(); base.Write(buffer); }
+        public override void Write(ReadOnlySpan<byte> buffer) { beforeWrite(Length); base.Write(buffer); }
 #endif
-        public override void WriteByte(byte value) { Check(); base.WriteByte(value); }
+        public override void WriteByte(byte value) { beforeWrite(Length); base.WriteByte(value); }
     }
 }
