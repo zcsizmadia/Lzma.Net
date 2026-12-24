@@ -61,8 +61,11 @@ internal sealed class LzmaEncoder : IDisposable
         }
     }
 
-    // Match finder
-    private readonly IMatchFinder _matchFinder;
+    // Match finder: _finder, or during a block encoded with a finder thread, _threadedFinder
+    // around it.
+    private IMatchFinder _matchFinder;
+    private readonly SlidingWindowMatchFinder _finder;
+    private ThreadedMatchFinder? _threadedFinder;
     private readonly LzmaEncoderProperties _props;
 
     // Length coder offsets
@@ -109,10 +112,11 @@ internal sealed class LzmaEncoder : IDisposable
         _matchLenProbs = new ushort[lenProbs];
         _repLenProbs = new ushort[lenProbs];
 
-        _matchFinder = props.UseBinaryTree
+        _finder = props.UseBinaryTree
             ? new BinaryTreeMatchFinder(props.DictionarySize, props.MatchMaxLen, props.CutValue, props.NiceLength)
             : new HashChainMatchFinder(props.DictionarySize, props.MatchMaxLen, props.CutValue,
                 props.NiceLength);
+        _matchFinder = _finder;
 
         ResetState();
     }
@@ -147,7 +151,8 @@ internal sealed class LzmaEncoder : IDisposable
     /// </summary>
     public void ResetDictionary()
     {
-        _matchFinder.Reset();
+        EndLzma2Block();
+        _finder.Reset();
     }
 
     // ---- LZMA2 chunks ----
@@ -177,12 +182,28 @@ internal sealed class LzmaEncoder : IDisposable
     private const int kFeedAhead = 4096;
 
     /// <summary>
-    /// Starts a block for <see cref="EncodeLzma2Chunk"/>, with state and dictionary reset.
+    /// Smallest block worth a finder thread: starting one takes about as long as encoding
+    /// a few hundred bytes, and a smaller block has little to gain.
     /// </summary>
-    public void BeginLzma2Block(ReadOnlySpan<byte> block)
+    internal const int MinFinderThreadBlock = 1 << 16;
+
+    /// <summary>
+    /// Starts a block for <see cref="EncodeLzma2Chunk"/>, with state and dictionary reset.
+    /// Call <see cref="EndLzma2Block"/> after the last chunk, or when giving up on the block.
+    /// </summary>
+    /// <param name="block">The whole block.</param>
+    /// <param name="finderThread">Run the match finder on a thread of its own. The output is
+    /// the same. Ignored for blocks under <see cref="MinFinderThreadBlock"/> and for the
+    /// fast parser, whose finder skips most of the searches a thread would have to do.</param>
+    public void BeginLzma2Block(ReadOnlySpan<byte> block, bool finderThread = false)
     {
         ResetState();
-        ResetDictionary();
+        EndLzma2Block();
+        if (finderThread && _props.UseBinaryTree && _props.OptimalParse && block.Length >= MinFinderThreadBlock)
+        {
+            _matchFinder = _threadedFinder ??= new ThreadedMatchFinder(_finder);
+        }
+        _matchFinder.Reset(); // the dictionary: clears the finder's tables, once
         // The binary-tree finder REQUIRES the whole block up front: its early subtree
         // adoption assumes the length limit never grows for later insertions, which
         // feeding in pieces would violate at the end of every piece (corrupting the tree).
@@ -195,6 +216,16 @@ internal sealed class LzmaEncoder : IDisposable
             _fed = 0;
             _feedEnd = block.Length;
         }
+    }
+
+    /// <summary>
+    /// Ends a block: stops its finder thread, if any. An encode that throws must get here
+    /// too, or the thread would wait forever for the parser.
+    /// </summary>
+    public void EndLzma2Block()
+    {
+        _threadedFinder?.Stop();
+        _matchFinder = _finder;
     }
 
     /// <summary>
@@ -228,7 +259,13 @@ internal sealed class LzmaEncoder : IDisposable
     }
 
     /// <summary>The match finder's window buffer, in bytes. Exposed for tests.</summary>
-    internal int MatchFinderBufferLength => ((SlidingWindowMatchFinder)_matchFinder).BufferLength;
+    internal int MatchFinderBufferLength => _finder.BufferLength;
+
+    /// <summary>Whether a finder thread is running. Exposed for tests.</summary>
+    internal bool FinderThreadRunning => _threadedFinder is { IsRunning: true };
+
+    /// <summary>Finder threads started so far. Exposed for tests.</summary>
+    internal int FinderThreadsStarted => _threadedFinder?.ThreadsStarted ?? 0;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void FeedAhead(ReadOnlySpan<byte> block)
@@ -1570,6 +1607,7 @@ internal sealed class LzmaEncoder : IDisposable
 
     public void Dispose()
     {
-        _matchFinder.Dispose();
+        EndLzma2Block(); // the thread uses the tables that go back to the pool
+        _finder.Dispose();
     }
 }
